@@ -1,3 +1,4 @@
 target/
 *.log
 run-*.ps1
+__pycache__/
