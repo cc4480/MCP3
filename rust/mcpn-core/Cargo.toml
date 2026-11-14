@@ -1,0 +1,15 @@
+[package]
+name = "mcpn-core"
+version = "0.1.0"
+edition = "2021"
+description = "MCP-N native Rust MCP server (rmcp, 2026-07-28) with stdio + HTTP/TLS"
+
+[dependencies]
+rmcp = { version = "3.8", features = ["transport-io", "transport-streamable-http-server"] }
+axum = { workspace = true }
+axum-server = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+toml = "0.8"
+mcpn-runtime = { workspace = true }

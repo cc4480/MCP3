@@ -1,0 +1,29 @@
+listen = "127.0.0.1:8080"
+scope = "mcp:tools:invoke"
+rate = 100.0
+burst = 100.0
+
+# --- auth: local Ed25519 key (default) ---
+# Create one with: mcpn keygen --priv issuer.key --pub issuer_pub.pem
+pubkey = "issuer_pub.pem"
+
+# --- auth alternative: external OIDC/JWKS (instead of pubkey) ---
+# Exactly one of pubkey / jwks_url is required (`mcpn config-check`
+# rejects files with neither or both).
+# jwks_url = "https://idp.example.com/.well-known/jwks.json"
+# jwt_issuer = "https://idp.example.com"
+# jwt_audience = "mcpn"
+
+# Mint a token with: mcpn mint --key issuer.key --cid demo --ttl 3600
+
+# --- per-tool scopes: proxy feature, ignored by mcpn-core ---
+# mcpn-core enforces the single `scope` above for every tool. For
+# per-tool scopes (echo vs exec, ...), put this server behind mcpn-proxy
+# and set [tool_scopes] in proxy.toml instead:
+# [tool_scopes]
+# echo = "mcp:tools:invoke"
+# exec = "mcp:tools:exec"
+
+# tls_cert = "cert.pem"
+# tls_key = "key.pem"
+# audit_log = "audit.log"

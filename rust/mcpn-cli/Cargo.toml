@@ -1,0 +1,18 @@
+[package]
+name = "mcpn-cli"
+version = "0.1.0"
+edition = "2021"
+description = "MCP-N operator CLI: keygen, mint, config-check, doctor, serve, proxy"
+
+[[bin]]
+name = "mcpn"
+path = "src/main.rs"
+
+[dependencies]
+mcpn-auth = { workspace = true }
+mcpn-runtime = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+toml = "0.8"
+base64 = "0.22"
+ed25519-dalek = "2"

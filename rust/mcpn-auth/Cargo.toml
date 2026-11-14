@@ -1,0 +1,18 @@
+[package]
+name = "mcpn-auth"
+version = "0.1.0"
+edition = "2021"
+description = "MCP-N auth core: Ed25519 tokens, scopes, and JWT/JWKS verification"
+license = "MIT"
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+thiserror = "1"
+jsonwebtoken = { version = "9", optional = true }
+
+[features]
+jwt = ["jsonwebtoken"]

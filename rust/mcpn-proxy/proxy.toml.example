@@ -1,0 +1,60 @@
+# mcpn-proxy configuration
+listen = "127.0.0.1:8090"
+upstream = "http://127.0.0.1:8000"
+pubkey = "issuer_pub.pem"
+
+# External OIDC/JWKS (alternative to pubkey)
+# jwks_url = "https://idp.example.com/.well-known/jwks.json"
+# jwt_issuer = "https://idp.example.com"
+# jwt_audience = "mcp-n"
+scope = "mcp:tools:invoke"
+
+# Per-tool scopes: calls to the named tool require that scope instead of
+# the default `scope` above. Unknown tools fall back to the default scope,
+# and JSON-RPC batch arrays are rejected outright (fail-closed).
+[tool_scopes]
+echo = "mcp:tools:invoke"
+# exec = "mcp:tools:exec"
+
+# TLS (recommended for any remote deployment)
+# tls_cert = "cert.pem"
+# tls_key = "key.pem"
+
+max_body = 4194304
+max_headers = 64
+rate = 100.0
+burst = 100.0
+
+# Structured JSON audit log (also always emitted to stderr)
+# audit_log = "audit.log"
+
+# --- SSRF egress guard ---
+# Loopback / RFC1918 / link-local upstream addresses (including the
+# 169.254.169.254 cloud-metadata address) are refused at startup and on
+# every request unless explicitly allowed here or via allow_private_upstream.
+# Only http:// and https:// upstream schemes are permitted.
+allow_private_upstream = false
+allowed_upstream_hosts = ["127.0.0.1"]
+# If non-empty, the upstream port must be in this list.
+# allowed_upstream_ports = [8000]
+# If non-empty, upstream responses must have a Content-Type with one of
+# these prefixes (parameters after `;` are ignored).
+# allowed_response_content_types = ["application/json"]
+# Cap on upstream response body bytes (fail-closed with 502 when exceeded).
+max_upstream_bytes = 4194304
+
+# --- Upstream client tuning (connection pool + timeouts) ---
+pool_max_idle_per_host = 8
+pool_idle_timeout_secs = 90
+tcp_keepalive_secs = 60
+request_timeout_secs = 30
+connect_timeout_secs = 10
+
+# --- Execution receipts (the default path when set) ---
+# Ed25519 signing key for per-call receipts + GET /seal. One of:
+#   raw 32-byte seed file (`mcpn keygen --format raw`),
+#   base64url seed text file, or PKCS8 PEM (`mcpn keygen` default).
+# Absent = verify-only mode (auth still enforced, no receipts emitted).
+# issuer_key = "issuer.key"
+# Stamped on every receipt; bump when the policy changes.
+# policy_version = "2026-11-14.1"

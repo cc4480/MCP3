@@ -1,0 +1,15 @@
+[package]
+name = "mcpn-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Shared auth + ops (rate limiting, audit logging) for MCP-N servers"
+
+[dependencies]
+mcpn-auth = { workspace = true }
+reqwest = { version = "0.12" }
+serde = { workspace = true }
+serde_json = "1"
+ed25519-dalek = "2"
+base64 = "0.22"
+sha2 = "0.10"
+thiserror = "1"
