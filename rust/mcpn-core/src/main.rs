@@ -28,7 +28,10 @@ use rmcp::{
     tool, tool_handler, tool_router, RoleServer, ServerHandler, ServiceExt,
 };
 
-use mcpn_runtime::{authorize, AuthState, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS};
+use mcpn_runtime::{
+    authorize_with_retry_after_tool, scopes::tool_name_from_body, AuthState, Ops, EVENT_ALLOW,
+    EVENT_DENY_HEADERS,
+};
 
 /// Hard cap on extractor-driven request bodies: 4 MiB.
 ///
@@ -204,10 +207,36 @@ async fn require_auth(
     let header_count = req.headers().len();
     if header_count > MAX_REQUEST_HEADERS {
         st.ops
-            .audit(EVENT_DENY_HEADERS, None, &method, &path, 431, elapsed());
+            .audit_with_tool(EVENT_DENY_HEADERS, None, &method, &path, 431, elapsed(), None);
         return StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.into_response();
     }
 
+    // Tool identity for the audit record (Step 1): for bounded,
+    // known-length POST bodies the body may be read once and put back;
+    // streaming or oversized bodies are left untouched (tool stays null).
+    let mut req = req;
+    let mut tool: Option<String> = None;
+    if method == "POST" {
+        let bounded = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n <= MAX_BODY_BYTES)
+            .unwrap_or(false);
+        if bounded {
+            let (parts, body) = req.into_parts();
+            match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+                Ok(bytes) => {
+                    tool = tool_name_from_body(&bytes);
+                    req = Request::from_parts(parts, axum::body::Body::from(bytes));
+                }
+                Err(_) => {
+                    req = Request::from_parts(parts, axum::body::Body::empty());
+                }
+            }
+        }
+    }
     let token = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -215,16 +244,24 @@ async fn require_auth(
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
 
-    match authorize(&st.auth, &st.ops, &st.scope, token, &method, &path, elapsed()).await {
+    match authorize_with_retry_after_tool(&st.auth, &st.ops, &st.scope, token, &method, &path, elapsed(), tool.as_deref()).await {
         Ok(claims) => {
             let resp = next.run(req).await;
             st.ops
-                .audit(EVENT_ALLOW, Some(&claims.cid), &method, &path, resp.status().as_u16(), elapsed());
+                .audit_with_tool(EVENT_ALLOW, Some(&claims.cid), &method, &path, resp.status().as_u16(), elapsed(), tool.as_deref());
             resp
         }
-        Err((status, _)) => StatusCode::from_u16(status)
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-            .into_response(),
+        Err((status, _, retry)) => {
+            let mut resp = StatusCode::from_u16(status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+                .into_response();
+            if status == 429 && retry > 0 {
+                if let Ok(v) = header::HeaderValue::from_str(&retry.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+            }
+            resp
+        }
     }
 }
 

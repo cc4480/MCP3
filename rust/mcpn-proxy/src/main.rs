@@ -17,7 +17,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use mcpn_runtime::{
-    authorize, AuthState, Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS,
+    authorize_with_retry_after, authorize_with_retry_after_tool, AuthState, Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS,
     EVENT_UPSTREAM_ERROR,
 };
 
@@ -453,22 +453,34 @@ async fn main() {
 
 /// `/metrics` requires the default-scope bearer; `/healthz` and
 /// `/readyz` stay public.
+/// Map an authorize denial to a response, adding `Retry-After` on 429
+/// (Step 2 of the gap-audit build order: the runtime already computed the
+/// value; the HTTP edge must emit it).
+fn denied_response(status: u16, retry: u64) -> Response {
+    let mut resp = StatusCode::from_u16(status)
+        .unwrap_or(StatusCode::UNAUTHORIZED)
+        .into_response();
+    if status == 429 && retry > 0 {
+        if let Ok(v) = header::HeaderValue::from_str(&retry.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+    }
+    resp
+}
 async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
-    match authorize(&st.auth, &st.ops, &st.scope, token, "GET", "/metrics", 0).await {
+    match authorize_with_retry_after(&st.auth, &st.ops, &st.scope, token, "GET", "/metrics", 0).await {
         Ok(_) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
             st.metrics.render(),
         )
             .into_response(),
-        Err((status, _)) => StatusCode::from_u16(status)
-            .unwrap_or(StatusCode::UNAUTHORIZED)
-            .into_response(),
+        Err((status, _, retry)) => denied_response(status, retry),
     }
 }
 
@@ -482,13 +494,9 @@ async fn seal(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoR
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
-    let claims = match authorize(&st.auth, &st.ops, &st.scope, token, "GET", "/seal", 0).await {
+    let claims = match authorize_with_retry_after_tool(&st.auth, &st.ops, &st.scope, token, "GET", "/seal", 0, None).await {
         Ok(c) => c,
-        Err((status, _)) => {
-            return StatusCode::from_u16(status)
-                .unwrap_or(StatusCode::UNAUTHORIZED)
-                .into_response()
-        }
+        Err((status, _, retry)) => return denied_response(status, retry),
     };
     match st.ledger.seal_for(&claims.cid) {
         Some(s) => (
@@ -550,7 +558,7 @@ async fn handle(
 
     if headers.len() > st.max_headers {
         st.ops
-            .audit(EVENT_DENY_HEADERS, None, &method_name, path, 431, latency());
+            .audit_with_tool(EVENT_DENY_HEADERS, None, &method_name, path, 431, latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
         st.ledger.emit("unknown", &tool_name, args_hash.clone(), receipts::empty_hash(), "deny_headers", None);
         return (StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "too many headers").into_response();
     }
@@ -558,7 +566,7 @@ async fn handle(
     // Batch arrays fail closed before auth/forwarding: they would
     // otherwise fall through to the default scope and be forwarded whole.
     if is_batch_body(&body) {
-        st.ops.audit("deny_batch", None, &method_name, path, 400, latency());
+        st.ops.audit_with_tool("deny_batch", None, &method_name, path, 400, latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
         st.metrics.record("deny_batch");
         st.ledger.emit("unknown", &tool_name, args_hash.clone(), receipts::empty_hash(), "deny_batch", None);
         return (StatusCode::BAD_REQUEST, "batch requests are not supported").into_response();
@@ -573,7 +581,7 @@ async fn handle(
     // Per-tool scope: tools/call bodies require their mapped scope,
     // everything else falls back to the default `--scope`.
     let need = mcpn_runtime::tool_scope_for_body(&st.policy, &body);
-    let claims = match authorize(
+    let claims = match authorize_with_retry_after_tool(
         &st.auth,
         &st.ops,
         &need,
@@ -581,6 +589,7 @@ async fn handle(
         &method_name,
         path,
         latency(),
+        if is_tool_call { Some(tool_name.as_str()) } else { None },
     )
     .await
     {
@@ -588,14 +597,12 @@ async fn handle(
             st.metrics.record("allow");
             c
         }
-        Err((status, ev)) => {
+        Err((status, ev, retry)) => {
             st.metrics.record(ev);
             // Denials get receipts too: the decision is exactly what an
             // auditor needs. No claims exist yet, so the chain is "unknown".
             st.ledger.emit("unknown", &tool_name, args_hash, receipts::empty_hash(), ev, None);
-            return StatusCode::from_u16(status)
-                .unwrap_or(StatusCode::UNAUTHORIZED)
-                .into_response()
+            return denied_response(status, retry);
         }
     };
 
@@ -608,14 +615,12 @@ async fn handle(
         &st.allowed_upstream_hosts,
         &st.allowed_upstream_ports,
     ) {
-        st.ops.audit(
-            EVENT_UPSTREAM_ERROR,
+        st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
             Some(&claims.cid),
             &method_name,
             path,
             502,
-            latency(),
-        );
+            latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
         eprintln!("blocked upstream {}: {}", url, reason);
         emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
         return (StatusCode::BAD_GATEWAY, "upstream blocked").into_response();
@@ -636,14 +641,12 @@ async fn handle(
             // Fail closed on oversized or off-allowlist upstream bodies.
             if let Some(len) = resp.content_length() {
                 if len > st.max_upstream_bytes as u64 {
-                    st.ops.audit(
-                        EVENT_UPSTREAM_ERROR,
+                    st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
                         Some(&claims.cid),
                         &method_name,
                         path,
                         502,
-                        latency(),
-                    );
+                        latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
                     emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
                     return (StatusCode::BAD_GATEWAY, "upstream response too large")
                         .into_response();
@@ -656,14 +659,12 @@ async fn handle(
                 .map(|s| s.to_string());
             if !response_content_type_ok(content_type.as_deref(), &st.allowed_response_content_types)
             {
-                st.ops.audit(
-                    EVENT_UPSTREAM_ERROR,
+                st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
                     Some(&claims.cid),
                     &method_name,
                     path,
                     502,
-                    latency(),
-                );
+                    latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
                 emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
                 return (StatusCode::BAD_GATEWAY, "upstream content type blocked").into_response();
             }
@@ -671,26 +672,22 @@ async fn handle(
             match resp.bytes().await {
                 Ok(bytes) => {
                     if bytes.len() > st.max_upstream_bytes {
-                        st.ops.audit(
-                            EVENT_UPSTREAM_ERROR,
+                        st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
                             Some(&claims.cid),
                             &method_name,
                             path,
                             502,
-                            latency(),
-                        );
+                            latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
                         emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
                         return (StatusCode::BAD_GATEWAY, "upstream response too large")
                             .into_response();
                     }
-                    st.ops.audit(
-                        EVENT_ALLOW,
+                    st.ops.audit_with_tool(EVENT_ALLOW,
                         Some(&claims.cid),
                         &method_name,
                         path,
                         status.as_u16(),
-                        latency(),
-                    );
+                        latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
                     // The default path: every real tool call earns a signed
                     // receipt, computed from the exact bytes on the wire.
                     if is_tool_call {
@@ -709,14 +706,12 @@ async fn handle(
                     })
                 }
                 Err(e) => {
-                    st.ops.audit(
-                        EVENT_UPSTREAM_ERROR,
+                    st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
                         Some(&claims.cid),
                         &method_name,
                         path,
                         502,
-                        latency(),
-                    );
+                        latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
                     emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
                     eprintln!("upstream error: {}", e);
                     (StatusCode::BAD_GATEWAY, "upstream error").into_response()
@@ -724,14 +719,12 @@ async fn handle(
             }
         }
         Err(e) => {
-            st.ops.audit(
-                EVENT_UPSTREAM_ERROR,
+            st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
                 Some(&claims.cid),
                 &method_name,
                 path,
                 502,
-                latency(),
-            );
+                latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
             emit_upstream_error(&st, &claims.cid, &tool_name, args_hash);
             eprintln!("upstream error: {}", e);
             (StatusCode::BAD_GATEWAY, "upstream error").into_response()
