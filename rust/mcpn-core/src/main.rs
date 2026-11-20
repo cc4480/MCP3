@@ -315,6 +315,7 @@ const KNOWN_KEYS: &[&str] = &[
     "tls_key",
     "resource_metadata_url",
     "revoked_jtis_file",
+    "delegation_max_depth",
 ];
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -322,6 +323,8 @@ struct FileConfig {
     resource_metadata_url: Option<String>,
     /// File of revoked token ids, appended to by `mcpn revoke`.
     revoked_jtis_file: Option<String>,
+    /// Longest delegation chain accepted (1 to 32, default 8).
+    delegation_max_depth: Option<u32>,
     listen: Option<String>,
     scope: Option<String>,
     rate: Option<f64>,
@@ -360,6 +363,8 @@ struct HttpSettings {
     /// RFC 9728 metadata URL advertised in `WWW-Authenticate` on 401/403.
     resource_metadata_url: Option<String>,
     revoked_jtis_file: Option<String>,
+    /// Longest delegation chain accepted (1 to 32).
+    delegation_max_depth: u32,
 }
 
 /// Value of `--name VALUE`. A flag with no value is an error rather than being
@@ -496,6 +501,19 @@ fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, S
         mcpn_runtime::check_metadata_url(u)?;
     }
 
+    let delegation_max_depth = match value(args, "--delegation-max-depth")? {
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| format!("--delegation-max-depth expects a whole number, got {:?}", v))?,
+        None => file.delegation_max_depth.unwrap_or(mcpn_runtime::delegation::DEFAULT_MAX_DEPTH),
+    };
+    if delegation_max_depth == 0 || delegation_max_depth > mcpn_runtime::delegation::HARD_MAX_DEPTH {
+        return Err(format!(
+            "delegation_max_depth must be between 1 and {}",
+            mcpn_runtime::delegation::HARD_MAX_DEPTH
+        ));
+    }
+
     Ok(HttpSettings {
         listen,
         scope,
@@ -506,6 +524,7 @@ fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, S
         tls,
         resource_metadata_url,
         revoked_jtis_file: value(args, "--revoked-jtis-file")?.or(file.revoked_jtis_file),
+        delegation_max_depth,
     })
 }
 
@@ -531,10 +550,14 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 .with_audience(audience.clone())
         }
     };
+    if settings.revoked_jtis_file.is_none() {
+        eprintln!("mcpn-core: warning: revoked_jtis_file is not set: `mcpn revoke` has no effect on this server");
+    }
     let auth = match &settings.revoked_jtis_file {
         Some(p) => auth.with_revocation_file(std::path::PathBuf::from(p)),
         None => auth,
     };
+    let auth = auth.with_delegation_max_depth(settings.delegation_max_depth);
 
     let service: StreamableHttpService<McpN, LocalSessionManager> = StreamableHttpService::new(
         || Ok(McpN::new()),
@@ -751,6 +774,15 @@ mod tests {
         assert_eq!(from_file.resource_metadata_url.as_deref(), Some("https://x/m"));
         assert!(config_warnings("resource_metadata_url = \"https://x/m\"").is_empty());
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn delegation_max_depth_is_validated() {
+        assert_eq!(load(&["--pubkey", "k.pem"]).unwrap().delegation_max_depth, 8);
+        assert_eq!(load(&["--pubkey", "k.pem", "--delegation-max-depth", "3"]).unwrap().delegation_max_depth, 3);
+        for bad in ["0", "33", "x"] {
+            assert!(load(&["--pubkey", "k.pem", "--delegation-max-depth", bad]).is_err(), "{}", bad);
+        }
     }
 
     #[test]

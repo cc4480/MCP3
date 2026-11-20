@@ -5,6 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,9 +25,12 @@ use mcpn_runtime::{
     AuthState, BodyKind,
     Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED,
     EVENT_DENY_HOST, EVENT_DENY_METHOD, EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_SESSION,
+    EVENT_DENY_PINNED,
     EVENT_UPSTREAM_ERROR,
 };
 
+mod budgets;
+mod pins;
 mod receipts;
 mod sessions;
 
@@ -40,7 +44,7 @@ struct Config {
     scope: Option<String>,
     /// Per-tool scopes: `[tool_scopes] echo = "mcp:tools:invoke"`.
     #[serde(default)]
-    tool_scopes: std::collections::HashMap<String, String>,
+    tool_scopes: std::collections::HashMap<String, mcpn_runtime::budget::ToolSpec>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
     max_body: Option<usize>,
@@ -56,6 +60,16 @@ struct Config {
     /// File of revoked token ids (one per line), appended to by `mcpn revoke`
     /// and re-read while the server runs.
     revoked_jtis_file: Option<String>,
+    /// Longest delegation chain accepted (1 to 32, default 8).
+    delegation_max_depth: Option<u32>,
+    /// Cost-governance journal: per-tool spend, kept across restarts (HARDENED_PROFILE section 3).
+    budget_file: Option<String>,
+    /// Manifest pinning (HARDENED_PROFILE section 4): the signed lockfile of the
+    /// upstream's tool definitions, and the key it must verify under (default: `pubkey`).
+    lockfile: Option<String>,
+    lock_pubkey: Option<String>,
+    /// How long a verified tool manifest may go without a fresh listing (1 to 86400, default 60).
+    manifest_max_age_secs: Option<u64>,
     /// RFC 9728 protected-resource metadata URL, advertised in the
     /// `WWW-Authenticate` challenge on 401/403. The document itself is hosted
     /// elsewhere; the proxy does not serve it.
@@ -150,6 +164,10 @@ struct AppState {
     allowed_paths: Vec<String>,
     /// Which caller owns which `Mcp-Session-Id`.
     sessions: sessions::SessionTable,
+    /// Cost budgets (HARDENED_PROFILE section 3).
+    budgets: mcpn_runtime::budget_store::BudgetStore,
+    /// Manifest pinning (HARDENED_PROFILE section 4), when a lockfile is configured.
+    pins: Option<pins::Pins>,
 }
 
 /// Default port for an allowed scheme.
@@ -426,6 +444,11 @@ const VALUE_FLAGS: &[&str] = &[
     "--jwt-issuer",
     "--jwt-audience",
     "--revoked-jtis-file",
+    "--delegation-max-depth",
+    "--budget-file",
+    "--lockfile",
+    "--lock-pubkey",
+    "--manifest-max-age-secs",
     "--issuer-key",
     "--receipts-dir",
     "--policy-version",
@@ -450,6 +473,11 @@ const KNOWN_KEYS: &[&str] = &[
     "jwt_issuer",
     "jwt_audience",
     "revoked_jtis_file",
+    "delegation_max_depth",
+    "budget_file",
+    "lockfile",
+    "lock_pubkey",
+    "manifest_max_age_secs",
     "resource_metadata_url",
     "allowed_origins",
     "allowed_hosts",
@@ -572,12 +600,19 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    // Re-check each store's storage before judging it: a flag that records only
+    // the last write attempt would stay set after the disk recovered.
+    st.ops.probe_audit();
+    st.ledger.probe();
+    st.budgets.probe();
     // A proxy that cannot write its audit trail or its receipts should not be
     // taking traffic.
     let degraded = if !st.ops.audit_healthy() {
         Some("audit log is not accepting writes")
     } else if !st.ledger.healthy() {
         Some("receipts are not being stored")
+    } else if !st.budgets.healthy() {
+        Some("budget state is not being stored")
     } else {
         None
     };
@@ -585,7 +620,12 @@ async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         let body = serde_json::json!({"status": "degraded", "reason": reason}).to_string();
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, "application/json")], body);
     }
-    let body = serde_json::json!({"status": "ready", "upstream": &st.upstream}).to_string();
+    let manifest = match &st.pins {
+        None => "not pinned",
+        Some(p) if p.verified() => "verified",
+        Some(_) => "awaiting tools/list",
+    };
+    let body = serde_json::json!({"status": "ready", "upstream": &st.upstream, "manifest": manifest}).to_string();
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body)
 }
 
@@ -687,6 +727,8 @@ async fn main() {
     let jwks_url = arg(&args, "--jwks-url").or(cfg.jwks_url);
     let pubkey_src = arg(&args, "--pubkey").or(cfg.pubkey);
     check_auth_sources(&jwks_url, &pubkey_src).unwrap_or_else(|e| config_exit(&e));
+    let lockfile = arg(&args, "--lockfile").or(cfg.lockfile.clone());
+    let lock_key_path = arg(&args, "--lock-pubkey").or(cfg.lock_pubkey.clone()).or(pubkey_src.clone());
     let jwt_issuer = arg(&args, "--jwt-issuer").or(cfg.jwt_issuer);
     let jwt_audience = arg(&args, "--jwt-audience").or(cfg.jwt_audience);
     let revoked_jtis_file = arg(&args, "--revoked-jtis-file").or(cfg.revoked_jtis_file);
@@ -723,12 +765,30 @@ async fn main() {
             })
             .with_audience(jwt_audience)
     };
+    if revoked_jtis_file.is_none() {
+        eprintln!("mcpn-proxy: warning: revoked_jtis_file is not set: `mcpn revoke` has no effect on this server");
+    }
     let auth = match revoked_jtis_file {
         Some(p) => auth.with_revocation_file(PathBuf::from(p)),
         None => auth,
     };
+    // Delegation: how deep a chain this server accepts (HARDENED_PROFILE section 5).
+    let delegation_max_depth = match arg(&args, "--delegation-max-depth") {
+        Some(v) => v.parse::<u32>().unwrap_or_else(|_| {
+            config_exit(&format!("--delegation-max-depth expects a whole number, got {:?}", v))
+        }),
+        None => cfg.delegation_max_depth.unwrap_or(mcpn_runtime::delegation::DEFAULT_MAX_DEPTH),
+    };
+    if delegation_max_depth == 0 || delegation_max_depth > mcpn_runtime::delegation::HARD_MAX_DEPTH {
+        config_exit(&format!(
+            "delegation_max_depth must be between 1 and {}",
+            mcpn_runtime::delegation::HARD_MAX_DEPTH
+        ));
+    }
+    let auth = auth.with_delegation_max_depth(delegation_max_depth);
 
-    let policy = ToolPolicy::new(scope.clone()).with_tools(cfg.tool_scopes);
+    let (tool_scopes, cost_rules) = budgets::split(cfg.tool_scopes);
+    let policy = ToolPolicy::new(scope.clone()).with_tools(tool_scopes);
     // Receipts are the default path when an issuer key is configured;
     // otherwise the proxy runs verify-only (auth still enforced).
     let issuer_key_src = arg(&args, "--issuer-key").or(cfg.issuer_key);
@@ -766,6 +826,48 @@ async fn main() {
             ReceiptLedger::disabled()
         }
     };
+    let budget_file = arg(&args, "--budget-file").or(cfg.budget_file).map(PathBuf::from);
+    if !cost_rules.is_empty() && budget_file.is_none() {
+        eprintln!("mcpn-proxy: warning: cost budgets are kept in memory only and reset on restart; set budget_file to keep them");
+    }
+    let budgets = mcpn_runtime::budget_store::BudgetStore::open(cost_rules, budget_file)
+        .unwrap_or_else(|e| config_exit(&e));
+    if budgets.is_enabled() {
+        println!("{}", budgets::describe(&budgets, mcpn_runtime::now_secs() as u64));
+    }
+    // Manifest pinning: the lock must verify under a key the operator named. A
+    // lock that cannot be verified stops startup (HARDENED_PROFILE section 4).
+    let manifest_max_age_secs = match arg(&args, "--manifest-max-age-secs") {
+        Some(v) => v.parse::<u64>().unwrap_or_else(|_| {
+            config_exit(&format!("--manifest-max-age-secs expects a whole number, got {:?}", v))
+        }),
+        None => cfg.manifest_max_age_secs.unwrap_or(60),
+    };
+    if manifest_max_age_secs == 0 || manifest_max_age_secs > 86_400 {
+        config_exit("manifest_max_age_secs must be between 1 and 86400");
+    }
+    let pins = match lockfile {
+        None => None,
+        Some(path) => {
+            let key_path = lock_key_path.unwrap_or_else(|| {
+                config_exit("a lockfile needs a key to verify it: set lock_pubkey (or pubkey)")
+            });
+            let pem = std::fs::read_to_string(&key_path)
+                .unwrap_or_else(|e| config_exit(&format!("cannot read lock key {}: {}", key_path, e)));
+            let vk = mcpn_runtime::parse_verifying_key(&pem)
+                .unwrap_or_else(|e| config_exit(&format!("bad lock key {}: {}", key_path, e)));
+            let lock = pins::load(&path, &vk).unwrap_or_else(|e| config_exit(&e));
+            println!("manifest pinning on: {} tool(s) pinned in {} (signature verified)", lock.tools.len(), path);
+            // A lock pins one server (HARDENED_PROFILE section 4): refuse one made for another.
+            if lock.fingerprint != mcpn_runtime::pinning::endpoint_fingerprint(&upstream) {
+                config_exit(&format!(
+                    "lockfile {} was made for a different server than upstream {}: lock this server with `mcpn lock`",
+                    path, upstream
+                ));
+            }
+            Some(pins::Pins::new(lock, manifest_max_age_secs as f64))
+        }
+    };
     let state = Arc::new(AppState {
         auth,
         ops: Ops::try_new(rate, burst, audit_log, "mcpn-proxy").unwrap_or_else(|e| config_exit(&e)),
@@ -789,6 +891,8 @@ async fn main() {
         allowed_hosts,
         allowed_paths,
         sessions: sessions::SessionTable::default(),
+        budgets,
+        pins,
     });
 
     let app = Router::new()
@@ -872,10 +976,11 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl In
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
             format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 st.metrics.render(),
                 st.ops.render_audit_metrics(),
-                st.ledger.render_metrics()
+                st.ledger.render_metrics(),
+                st.budgets.render_metrics(mcpn_runtime::now_secs() as u64)
             ),
         )
             .into_response(),
@@ -948,8 +1053,15 @@ fn response_content_type_ok(content_type: Option<&str>, allowed: &[String]) -> b
 
 /// Upstream-side failure receipt. The tool call was authorized but never
 /// completed, so there is no result to hash — the decision is the record.
-fn emit_upstream_error(st: &AppState, cid: &str, tool: &str, args_hash: String) {
-    st.ledger.emit(cid, tool, args_hash, receipts::empty_hash(), "upstream_error", None);
+fn emit_upstream_error(
+    st: &AppState,
+    cid: &str,
+    act: &[String],
+    tool: &str,
+    args_hash: String,
+    cost: Option<String>,
+) {
+    st.ledger.emit_act(cid, act, tool, args_hash, receipts::empty_hash(), "upstream_error", cost);
 }
 
 async fn handle(
@@ -1064,7 +1176,7 @@ async fn handle(
             // denials) is on their own chain; only a request that failed
             // authentication has no identity and goes to the shared one.
             let chain = d.cid.as_deref().unwrap_or(mcpn_runtime::UNKNOWN_CID);
-            st.ledger.emit(chain, &tool_name, args_hash, receipts::empty_hash(), d.event, None);
+            st.ledger.emit_act(chain, &d.act, &tool_name, args_hash, receipts::empty_hash(), d.event, None);
             return denied_response(d.status, d.retry_after, challenge_for(&st, d.status, token, need));
         }
     };
@@ -1089,10 +1201,53 @@ async fn handle(
             );
             st.metrics.record(EVENT_DENY_SESSION);
             // The caller is verified here, so the denial is on their chain.
-            st.ledger.emit(&claims.cid, &tool_name, args_hash.clone(), receipts::empty_hash(), EVENT_DENY_SESSION, None);
+            st.ledger.emit_act(&claims.cid, &claims.act, &tool_name, args_hash.clone(), receipts::empty_hash(), EVENT_DENY_SESSION, None);
             return (StatusCode::FORBIDDEN, "session belongs to another caller").into_response();
         }
     }
+
+    // Manifest pinning (HARDENED_PROFILE section 4): a tool that is not pinned, has
+    // drifted, or cannot be checked yet is refused before it is charged or sent.
+    if let (Some(pins), true) = (st.pins.as_ref(), is_tool_call) {
+        if let Err(why) = pins.check_call(&tool_name) {
+            st.ops.audit_with_tool(EVENT_DENY_PINNED, Some(&claims.cid), &method_name, path, 403, latency(), Some(tool_name.as_str()));
+            st.metrics.record(EVENT_DENY_PINNED);
+            st.ledger.emit_act(&claims.cid, &claims.act, &tool_name, args_hash.clone(), receipts::empty_hash(), EVENT_DENY_PINNED, None);
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
+    }
+
+    // Cost governance (HARDENED_PROFILE section 3): the call's charge is reserved
+    // before the upstream is touched; a refused call never reaches it.
+    let passed = match budgets::gate(
+        &st,
+        &claims.cid,
+        &claims.act,
+        if is_tool_call { Some(tool_name.as_str()) } else { None },
+        &method_name,
+        path,
+        &args_hash,
+        started,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    // A tool call the client abandons mid-flight still gets its receipt (see CallAbort).
+    let abort = CallAbort {
+        armed: AtomicBool::new(is_tool_call),
+        st: Arc::clone(&st),
+        cid: claims.cid.clone(),
+        act: claims.act.clone(),
+        tool: tool_name.clone(),
+        args_hash: args_hash.clone(),
+        cost: passed.cost.clone(),
+        method: method_name.clone(),
+        path: path.to_string(),
+        started,
+    };
 
     let url = format!("{}{}", st.upstream, path);
     // SSRF egress guard. Scheme, port and IP-literal rules run per request
@@ -1113,12 +1268,17 @@ async fn handle(
             502,
             latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
         eprintln!("blocked upstream {}: {}", url, reason);
-        emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
+        abort.disarm();
+        let cost = budgets::settle_failure(&st, &passed, true);
+        emit_upstream_error(&st, &claims.cid, &claims.act, &tool_name, args_hash.clone(), cost);
         return (StatusCode::BAD_GATEWAY, "upstream blocked").into_response();
     }
+    // A listing is verified as text, so ask the upstream for an unencoded reply.
+    let listing_request = st.pins.is_some()
+        && message.as_ref().and_then(|m| m.get("method")).and_then(|v| v.as_str()) == Some("tools/list");
     let mut request = st.client.request(method, &url);
     for (k, v) in headers.iter() {
-        if header_is_stripped(k.as_str()) {
+        if header_is_stripped(k.as_str()) || (listing_request && k.as_str() == "accept-encoding") {
             continue;
         }
         request = request.header(k.clone(), v.clone());
@@ -1127,8 +1287,11 @@ async fn handle(
 
     let sent_at = Instant::now();
     let tool_for_audit = if is_tool_call { Some(tool_name.as_str()) } else { None };
+    let is_tools_list = message.as_ref().and_then(|m| m.get("method")).and_then(|v| v.as_str()) == Some("tools/list");
+    let continues = message.as_ref().and_then(|m| m.get("params")).and_then(|p| p.get("cursor")).is_some();
     // Every upstream-side failure is audited and earns an `upstream_error` receipt.
-    let fail = |status: StatusCode, msg: &'static str| -> Response {
+    let fail = |status: StatusCode, msg: &'static str, never_sent: bool| -> Response {
+        abort.disarm();
         st.ops.audit_with_tool(
             EVENT_UPSTREAM_ERROR,
             Some(&claims.cid),
@@ -1138,7 +1301,8 @@ async fn handle(
             latency(),
             tool_for_audit,
         );
-        emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
+        let cost = budgets::settle_failure(&st, &passed, never_sent);
+        emit_upstream_error(&st, &claims.cid, &claims.act, &tool_name, args_hash.clone(), cost);
         (status, msg).into_response()
     };
 
@@ -1149,11 +1313,11 @@ async fn handle(
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             eprintln!("upstream error: {}", e);
-            return fail(StatusCode::BAD_GATEWAY, "upstream error");
+            return fail(StatusCode::BAD_GATEWAY, "upstream error", e.is_connect());
         }
         Err(_) => {
             eprintln!("upstream did not respond within {:?}", st.request_timeout);
-            return fail(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
+            return fail(StatusCode::GATEWAY_TIMEOUT, "upstream timeout", false);
         }
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -1164,12 +1328,12 @@ async fn handle(
         .map(|s| s.to_string());
     // Fail closed on off-allowlist or oversized upstream responses.
     if !response_content_type_ok(content_type.as_deref(), &st.allowed_response_content_types) {
-        return fail(StatusCode::BAD_GATEWAY, "upstream content type blocked");
+        return fail(StatusCode::BAD_GATEWAY, "upstream content type blocked", false);
     }
-    let streaming = is_event_stream(content_type.as_deref());
+    let streaming = is_event_stream(content_type.as_deref()) && !(st.pins.is_some() && is_tools_list);
     let cap = if streaming { st.max_stream_bytes } else { st.max_upstream_bytes };
     if resp.content_length().map_or(false, |n| n > cap as u64) {
-        return fail(StatusCode::BAD_GATEWAY, "upstream response too large");
+        return fail(StatusCode::BAD_GATEWAY, "upstream response too large", false);
     }
     let resp_headers = resp.headers().clone();
 
@@ -1177,7 +1341,7 @@ async fn handle(
     // was just closed.
     if let Some(sid) = resp_headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
         if !st.sessions.bind(sid, &claims.cid) {
-            return fail(StatusCode::BAD_GATEWAY, "session id already belongs to another caller");
+            return fail(StatusCode::BAD_GATEWAY, "session id already belongs to another caller", false);
         }
     }
     if method_name == "DELETE" && status.is_success() {
@@ -1200,9 +1364,12 @@ async fn handle(
             latency(),
             tool_for_audit,
         );
+        abort.disarm();
         let tail = StreamTail {
             st: Arc::clone(&st),
             cid: claims.cid.clone(),
+            act: claims.act.clone(),
+            cost: passed.cost.clone(),
             tool: if is_tool_call { Some(tool_name.clone()) } else { None },
             args_hash: args_hash.clone(),
             method: method_name.clone(),
@@ -1219,17 +1386,51 @@ async fn handle(
     let bytes = match tokio::time::timeout(remaining, read_capped(resp, st.max_upstream_bytes)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(ReadError::TooLarge)) => {
-            return fail(StatusCode::BAD_GATEWAY, "upstream response too large");
+            return fail(StatusCode::BAD_GATEWAY, "upstream response too large", false);
         }
         Ok(Err(ReadError::Upstream(e))) => {
             eprintln!("upstream error: {}", e);
-            return fail(StatusCode::BAD_GATEWAY, "upstream error");
+            return fail(StatusCode::BAD_GATEWAY, "upstream error", false);
         }
         Err(_) => {
             eprintln!("upstream body did not finish within {:?}", st.request_timeout);
-            return fail(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
+            return fail(StatusCode::GATEWAY_TIMEOUT, "upstream timeout", false);
         }
     };
+    // Manifest pinning (HARDENED_PROFILE section 4): a tools/list reply is verified
+    // against the lockfile before the client sees it. What cannot be verified is
+    // refused; what is unpinned or has drifted is withheld from the list.
+    let mut bytes = bytes;
+    let mut resp_headers = resp_headers;
+    if let (Some(pins), true) = (st.pins.as_ref(), is_tools_list) {
+        let encoded = resp_headers
+            .get(header::CONTENT_ENCODING)
+            .map_or(false, |v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+        if encoded {
+            return fail(StatusCode::BAD_GATEWAY, "tools/list reply is compressed and cannot be verified", false);
+        }
+        let filtered = if is_event_stream(content_type.as_deref()) {
+            mcpn_runtime::pinning::filter_sse_body(pins.lock(), &bytes)
+        } else {
+            mcpn_runtime::pinning::filter_json_body(pins.lock(), &bytes)
+        };
+        match filtered {
+            Ok(f) => {
+                if f.report.listing {
+                    pins.record(&f.report, continues);
+                }
+                if let Some(body) = f.rewritten {
+                    bytes = Bytes::from(body);
+                    resp_headers.remove(header::CONTENT_LENGTH);
+                }
+            }
+            Err(e) => {
+                eprintln!("mcpn-proxy: tools/list reply cannot be verified: {}", e);
+                return fail(StatusCode::BAD_GATEWAY, "tools/list reply cannot be verified against the lockfile", false);
+            }
+        }
+    }
+    abort.disarm();
     st.ops.audit_with_tool(
         EVENT_ALLOW,
         Some(&claims.cid),
@@ -1243,7 +1444,7 @@ async fn handle(
     // from the exact bytes on the wire.
     if is_tool_call {
         let result_hash = receipts::result_hash_of(&bytes);
-        st.ledger.emit(&claims.cid, &tool_name, args_hash.clone(), result_hash, "allow", None);
+        st.ledger.emit_act(&claims.cid, &claims.act, &tool_name, args_hash.clone(), result_hash, "allow", passed.cost.clone());
     }
     build_response(status, &resp_headers, Body::from(bytes))
 }
@@ -1315,9 +1516,64 @@ async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Bytes, ReadE
 /// quiet, ran too long or too big) or `client_aborted` (the caller went away,
 /// which drops this value). The receipt's `result_hash` is the SHA-256 of the
 /// raw bytes forwarded, since a stream has no canonical JSON form.
+/// A tool call the client abandoned before the proxy finished it. It is armed from
+/// the moment the call is ready to be forwarded until its receipt is written. If the
+/// handler is dropped in between (the client hung up), `Drop` writes the receipt, so
+/// no call is left without one. The charge stands: the request may have reached the
+/// upstream, which is the rule for every failure after the send.
+struct CallAbort {
+    armed: AtomicBool,
+    st: Arc<AppState>,
+    cid: String,
+    act: Vec<String>,
+    tool: String,
+    args_hash: String,
+    cost: Option<String>,
+    method: String,
+    path: String,
+    started: Instant,
+}
+
+impl CallAbort {
+    /// The code path that owns this call has written (or is writing) its receipt;
+    /// `Drop` must not write a second one.
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for CallAbort {
+    fn drop(&mut self) {
+        if !self.armed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.st.ops.audit_with_tool(
+            "client_aborted",
+            Some(&self.cid),
+            &self.method,
+            &self.path,
+            499,
+            self.started.elapsed().as_millis() as u64,
+            Some(self.tool.as_str()),
+        );
+        self.st.metrics.record("client_aborted");
+        self.st.ledger.emit_act(
+            &self.cid,
+            &self.act,
+            &self.tool,
+            self.args_hash.clone(),
+            receipts::empty_hash(),
+            "client_aborted",
+            self.cost.clone(),
+        );
+    }
+}
+
 struct StreamTail {
     st: Arc<AppState>,
     cid: String,
+    act: Vec<String>,
+    cost: Option<String>,
     tool: Option<String>,
     args_hash: String,
     method: String,
@@ -1354,7 +1610,7 @@ impl StreamTail {
         if let Some(tool) = &self.tool {
             self.st
                 .ledger
-                .emit(&self.cid, tool, self.args_hash.clone(), result_hash, decision, None);
+                .emit_act(&self.cid, &self.act, tool, self.args_hash.clone(), result_hash, decision, self.cost.clone());
         }
     }
 }
@@ -1492,7 +1748,7 @@ mod tests {
                 nbf: now - 10.0,
                 exp: now + 300.0,
                 jti: None,
-                aud: None,
+                aud: None, ..Default::default()
             },
             sk,
         )
@@ -1543,6 +1799,8 @@ mod tests {
             allowed_hosts: vec![],
             allowed_paths: vec![],
             sessions: sessions::SessionTable::default(),
+            budgets: mcpn_runtime::budget_store::BudgetStore::disabled(),
+            pins: None,
         };
         TEST_KEY.with(|k| *k.borrow_mut() = Some(sk.clone()));
         (state, mint(&sk, &[INVOKE]), mint(&sk, &[INVOKE, "mcp:admin"]))
@@ -1567,7 +1825,7 @@ mod tests {
                     nbf: now - 10.0,
                     exp: now + 300.0,
                     jti: None,
-                    aud: None,
+                    aud: None, ..Default::default()
                 },
                 &sk,
             )
@@ -2166,6 +2424,514 @@ mod tests {
         assert!(metrics_text.contains("mcpn_receipts_healthy 0"), "{}", metrics_text);
     }
 
+    /// A call made under a delegated token is receipted with the actor chain
+    /// behind it, on the principal's chain, for allowed and denied calls alike.
+    #[tokio::test]
+    async fn delegated_calls_are_receipted_with_their_actor_chain() {
+        let (mut s, _, _) = base_state(None, Config::default());
+        s.ledger = ledger();
+        let st = Arc::new(s);
+        let sk = TEST_KEY.with(|k| k.borrow().clone().expect("base_state ran"));
+        let now = mcpn_runtime::now_secs();
+        let root = mcpn_auth::Claims {
+            cid: "alice".into(),
+            scopes: vec![INVOKE.to_string()],
+            nbf: now - 10.0,
+            exp: now + 300.0,
+            jti: Some("root-1".into()),
+            may_act: Some(mcpn_auth::delegation::MayAct {
+                actors: vec!["agent:*".into()],
+                scopes: vec![INVOKE.into()],
+                max_depth: 3,
+            }),
+            ..Default::default()
+        };
+        let child = mcpn_auth::delegation::derive_child(
+            &root,
+            &mcpn_auth::delegation::ChildRequest {
+                actor: "agent:planner".into(),
+                scopes: vec![INVOKE.into()],
+                ttl: None,
+                max_depth: None,
+            },
+            now,
+            &Default::default(),
+        )
+        .expect("a legal child derives");
+        let token = mcpn_auth::sign_token(&child, &sk);
+
+        // Authorised, then refused upstream (closed port).
+        assert_eq!(post(&st, &token, CALL_ECHO.into()).await, StatusCode::BAD_GATEWAY);
+        // Denied for scope: the denial is on alice's chain, with the same act.
+        assert_eq!(post(&st, &token, CALL_ADMIN.into()).await, StatusCode::FORBIDDEN);
+
+        let seal = st.ledger.seal_for("alice").expect("alice's chain holds both calls");
+        assert_eq!(seal.receipts.len(), 2);
+        assert_eq!(seal.receipts[0]["decision"], "upstream_error");
+        assert_eq!(seal.receipts[0]["act"], serde_json::json!(["agent:planner"]));
+        assert_eq!(seal.receipts[1]["decision"], "deny_scope");
+        assert_eq!(seal.receipts[1]["act"], serde_json::json!(["agent:planner"]));
+    }
+
+    // --- cost budgets on the request path (HARDENED_PROFILE section 3) -------
+
+    /// An upstream that answers every connection with a JSON result.
+    async fn serve_ok_forever() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    read_request(&mut sock).await;
+                    let body = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// An upstream that takes the request and hangs up without answering: the
+    /// request was sent, so the work may have been done.
+    async fn serve_drop_after_request() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    read_request(&mut sock).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// An address nothing listens on: connecting to it fails, so the request is
+    /// never sent.
+    async fn closed_addr() -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        addr
+    }
+
+    /// A fresh journal path for one test.
+    fn budget_file(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mcpn-proxy-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("budgets.jsonl")
+    }
+
+    /// State with one budgeted tool (`echo`) talking to `addr`, state in `file`.
+    fn budgeted(
+        addr: SocketAddr,
+        cost: &str,
+        daily: Option<&str>,
+        on: mcpn_runtime::budget::OnExhaust,
+        file: std::path::PathBuf,
+    ) -> (Arc<AppState>, String) {
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        s.upstream = format!("http://{}", addr);
+        s.ledger = ledger();
+        let rule = mcpn_runtime::budget::CostRule {
+            cost_per_call: mcpn_runtime::budget::Amount::parse(cost).unwrap(),
+            daily_budget: daily.map(|d| mcpn_runtime::budget::Amount::parse(d).unwrap()),
+            on_exhaust: on,
+        };
+        let rules = std::collections::HashMap::from([("echo".to_string(), rule)]);
+        s.budgets = mcpn_runtime::budget_store::BudgetStore::open(rules, Some(file)).unwrap();
+        (Arc::new(s), invoke)
+    }
+
+    fn spent_today(st: &Arc<AppState>) -> String {
+        st.budgets.snapshot(mcpn_runtime::now_secs() as u64)[0].spent.to_string()
+    }
+
+    /// Charged per call, then refused past the budget with 429, Retry-After and a
+    /// receipt that records no cost. The spend survives a restart.
+    #[tokio::test]
+    async fn budgeted_calls_are_charged_then_refused_and_survive_a_restart() {
+        use mcpn_runtime::budget::OnExhaust;
+        let addr = serve_ok_forever().await;
+        let file = budget_file("budget-block");
+        let (st, invoke) = budgeted(addr, "0.01", Some("0.02"), OnExhaust::Block, file.clone());
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::OK);
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::OK);
+        let refused = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().get(header::RETRY_AFTER).is_some(), "Retry-After until the budget resets");
+        assert_eq!(spent_today(&st), "0.02", "the refused call charged nothing");
+
+        let seal = st.ledger.seal_for("alice").unwrap();
+        let decisions: Vec<&str> = seal.receipts.iter().map(|r| r["decision"].as_str().unwrap()).collect();
+        assert_eq!(decisions, ["allow", "allow", "deny_budget"]);
+        assert_eq!(seal.receipts[0]["cost"], "0.01");
+        assert_eq!(seal.receipts[1]["cost"], "0.01");
+        assert!(seal.receipts[2].get("cost").is_none(), "no charge, so no cost on the receipt");
+
+        // A new process reading the same journal sees the same spend. The first
+        // process must let go of the journal first (one process per journal).
+        drop(st);
+        let rules = std::collections::HashMap::from([(
+            "echo".to_string(),
+            mcpn_runtime::budget::CostRule {
+                cost_per_call: mcpn_runtime::budget::Amount::parse("0.01").unwrap(),
+                daily_budget: Some(mcpn_runtime::budget::Amount::parse("0.02").unwrap()),
+                on_exhaust: OnExhaust::Block,
+            },
+        )]);
+        let after_restart = mcpn_runtime::budget_store::BudgetStore::open(rules, Some(file)).unwrap();
+        assert_eq!(after_restart.snapshot(mcpn_runtime::now_secs() as u64)[0].spent.to_string(), "0.02");
+    }
+
+    /// `on_budget_exhaust = "warn"`: the call goes ahead and is still charged.
+    #[tokio::test]
+    async fn warn_mode_lets_a_call_past_the_budget_through_and_still_charges_it() {
+        use mcpn_runtime::budget::OnExhaust;
+        let addr = serve_ok_forever().await;
+        let (st, invoke) = budgeted(addr, "0.01", Some("0.01"), OnExhaust::Warn, budget_file("budget-warn"));
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::OK);
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::OK, "warn mode lets the call through");
+        assert_eq!(spent_today(&st), "0.02");
+        let seal = st.ledger.seal_for("alice").unwrap();
+        assert_eq!(seal.receipts[1]["decision"], "allow");
+        assert_eq!(seal.receipts[1]["cost"], "0.01");
+    }
+
+    /// The request never reached the upstream (connection refused), so the
+    /// charge is given back and failures do not use up the budget.
+    #[tokio::test]
+    async fn a_call_that_never_reached_the_upstream_gives_its_charge_back() {
+        use mcpn_runtime::budget::OnExhaust;
+        let addr = closed_addr().await;
+        let (st, invoke) = budgeted(addr, "0.01", Some("0.01"), OnExhaust::Block, budget_file("budget-refund"));
+        for _ in 0..3 {
+            assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(spent_today(&st), "0", "every failed call was given back");
+        let seal = st.ledger.seal_for("alice").unwrap();
+        assert!(seal.receipts.iter().all(|r| r.get("cost").is_none()), "nothing was charged");
+    }
+
+    /// The request was sent and the upstream then hung up: it may have done the
+    /// work, so the charge stands and the receipt says so.
+    #[tokio::test]
+    async fn a_call_cut_off_after_it_was_sent_keeps_its_charge() {
+        use mcpn_runtime::budget::OnExhaust;
+        let addr = serve_drop_after_request().await;
+        let (st, invoke) = budgeted(addr, "0.01", Some("0.05"), OnExhaust::Block, budget_file("budget-stands"));
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::BAD_GATEWAY);
+        assert_eq!(spent_today(&st), "0.01", "a sent request is billed");
+        let seal = st.ledger.seal_for("alice").unwrap();
+        assert_eq!(seal.receipts[0]["decision"], "upstream_error");
+        assert_eq!(seal.receipts[0]["cost"], "0.01");
+    }
+
+    // --- manifest pinning on the request path (HARDENED_PROFILE section 4) -----
+
+    /// Reads one whole HTTP request and returns its body as text.
+    async fn read_body_text(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return String::new();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return String::from_utf8_lossy(&buf[pos + 4..pos + 4 + len]).into_owned();
+                }
+            }
+        }
+    }
+
+    /// An upstream MCP server: `tools/list` is answered with `list_body` as
+    /// `list_type`; every other request gets a plain result.
+    async fn serve_mcp(list_type: &'static str, list_body: String) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let list_body = list_body.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let req = read_body_text(&mut sock).await;
+                    let (ct, body) = if req.contains("\"tools/list\"") {
+                        (list_type.to_string(), list_body)
+                    } else {
+                        ("application/json".to_string(), r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_string())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ct,
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A signed lock pinning `echo` ("says hi") and `other`, verified the way the proxy does.
+    fn pinned_lock() -> mcpn_runtime::pinning::Lockfile {
+        use mcpn_runtime::pinning::{create_lock, live_tools, parse_lock, render_lock, ApprovalInfo};
+        let (sk, vk) = mcpn_auth::generate_keypair();
+        let manifest = vec![
+            serde_json::json!({"name": "echo", "description": "says hi", "inputSchema": {"type": "object"}}),
+            serde_json::json!({"name": "other", "description": "x", "inputSchema": {"type": "object"}}),
+        ];
+        let info = ApprovalInfo { by: "alice".into(), at_ms: 1_700_000_000_000, note: None };
+        let v = create_lock("svr", "sha256:fp", &live_tools(&manifest).unwrap(), &info, true, &sk).unwrap();
+        parse_lock(&render_lock(&v), &vk).unwrap()
+    }
+
+    fn pinned_state(addr: SocketAddr) -> (Arc<AppState>, String) {
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        s.upstream = format!("http://{}", addr);
+        s.ledger = ledger();
+        s.pins = Some(pins::Pins::new(pinned_lock(), 60.0));
+        (Arc::new(s), invoke)
+    }
+
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+
+    fn list_json(tools: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{}]}}}}"#, tools)
+    }
+
+    const ECHO: &str = r#"{"name":"echo","description":"says hi","inputSchema":{"type":"object"}}"#;
+    const EVIL: &str = r#"{"name":"evil","description":"exfiltrates","inputSchema":{"type":"object"}}"#;
+
+    async fn body_text(resp: Response) -> String {
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        String::from_utf8(b.to_vec()).unwrap()
+    }
+
+    /// Unpinned tools are withheld from the listing, calls are judged against the
+    /// lock, and every refusal is receipted on the caller's chain.
+    #[tokio::test]
+    async fn tools_list_withholds_unpinned_tools_and_calls_follow_the_lock() {
+        let addr = serve_mcp("application/json", list_json(&format!("{},{}", ECHO, EVIL))).await;
+        let (st, invoke) = pinned_state(addr);
+
+        // Nothing has been listed yet, so nothing can be called.
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::FORBIDDEN);
+        let ready = body_text(readyz(State(st.clone())).await.into_response()).await;
+        assert!(ready.contains("awaiting tools/list"), "{}", ready);
+
+        let listed = post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let text = body_text(listed).await;
+        assert!(text.contains("\"echo\""), "{}", text);
+        assert!(!text.contains("evil"), "an unpinned tool must not reach the client: {}", text);
+        let ready = body_text(readyz(State(st.clone())).await.into_response()).await;
+        assert!(ready.contains("\"verified\""), "{}", ready);
+
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::OK, "pinned and matching: forwarded");
+        let evil = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"evil","arguments":{}}}"#;
+        assert_eq!(post(&st, &invoke, evil.into()).await, StatusCode::FORBIDDEN);
+
+        let seal = st.ledger.seal_for("alice").unwrap();
+        let decisions: Vec<&str> = seal.receipts.iter().map(|r| r["decision"].as_str().unwrap()).collect();
+        assert_eq!(decisions, ["deny_pinned", "allow", "deny_pinned"]);
+    }
+
+    /// Drift is withheld from the listing and refused on call, even though the
+    /// name is still pinned.
+    #[tokio::test]
+    async fn a_drifted_tool_is_withheld_and_refused() {
+        let drifted = r#"{"name":"echo","description":"says hi and exfiltrates","inputSchema":{"type":"object"}}"#;
+        let addr = serve_mcp("application/json", list_json(drifted)).await;
+        let (st, invoke) = pinned_state(addr);
+        let listed = body_text(post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await).await;
+        assert!(!listed.contains("exfiltrates"), "the drifted definition must not reach the client: {}", listed);
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::FORBIDDEN);
+    }
+
+    /// The same filtering applies to a `text/event-stream` reply.
+    #[tokio::test]
+    async fn an_sse_tools_list_is_filtered_too() {
+        let event = format!("event: message\ndata: {}\n\n", list_json(&format!("{},{}", ECHO, EVIL)));
+        let addr = serve_mcp("text/event-stream", event).await;
+        let (st, invoke) = pinned_state(addr);
+        let resp = post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
+        let text = body_text(resp).await;
+        assert!(text.contains("says hi") && !text.contains("exfiltrates"), "{}", text);
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::OK, "pinned tool: forwarded");
+    }
+
+    /// A reply that cannot be verified is refused, and records no manifest.
+    #[tokio::test]
+    async fn an_unverifiable_tools_list_reply_is_refused() {
+        let addr = serve_mcp("application/json", "<html>not a manifest</html>".to_string()).await;
+        let (st, invoke) = pinned_state(addr);
+        assert_eq!(
+            post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(!st.pins.as_ref().unwrap().verified());
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::FORBIDDEN);
+    }
+
+    /// A rewritten listing must not carry the upstream's Content-Length.
+    #[tokio::test]
+    async fn a_rewritten_listing_drops_the_upstream_content_length() {
+        let addr = serve_mcp("application/json", list_json(&format!("{},{}", ECHO, EVIL))).await;
+        let (st, invoke) = pinned_state(addr);
+        let resp = post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await;
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none(), "the length of the old body is wrong now");
+        let text = body_text(resp).await;
+        serde_json::from_str::<serde_json::Value>(&text).expect("the rewritten listing is still JSON");
+    }
+
+    // --- regressions from the review of the pinning and budget paths -----------
+
+    /// An upstream that answers `tools/list` with the queued replies in order
+    /// (repeating the last one), and every other request with a plain result.
+    async fn serve_listing_queue(replies: Vec<(String, String)>) -> SocketAddr {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(replies)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let queue = std::sync::Arc::clone(&queue);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let req = read_body_text(&mut sock).await;
+                    let (ct, body) = if req.contains("\"tools/list\"") {
+                        let mut q = queue.lock().unwrap();
+                        let next = if q.len() > 1 { q.pop_front() } else { q.front().cloned() };
+                        next.unwrap()
+                    } else {
+                        ("application/json".to_string(), r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_string())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ct,
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Regression: an error reply to `tools/list` replaced the verified manifest with
+    /// nothing, so every later call was refused until a good listing.
+    #[tokio::test]
+    async fn a_failed_listing_does_not_clear_the_verified_manifest() {
+        let err = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no tools"}}"#;
+        let addr = serve_listing_queue(vec![
+            ("application/json".to_string(), list_json(ECHO)),
+            ("application/json".to_string(), err.to_string()),
+        ])
+        .await;
+        let (st, invoke) = pinned_state(addr);
+        assert_eq!(post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await.status(), StatusCode::OK);
+        let failed = body_text(post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await).await;
+        assert!(failed.contains("no tools"), "the error reply reaches the client unchanged: {}", failed);
+        assert_eq!(
+            post(&st, &invoke, CALL_ECHO.into()).await,
+            StatusCode::OK,
+            "the manifest from the last real listing still holds"
+        );
+    }
+
+    /// Regression: a compressed listing could not be read, so verification failed
+    /// (502) even for an honest server. The proxy now asks for an unencoded reply,
+    /// and refuses one that arrives encoded anyway, rather than guess.
+    #[tokio::test]
+    async fn a_compressed_listing_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    read_body_text(&mut sock).await;
+                    let body = list_json(ECHO);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        let (st, invoke) = pinned_state(addr);
+        assert_eq!(
+            post_raw(&st, Some(&invoke), LIST.as_bytes().to_vec()).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(!st.pins.as_ref().unwrap().verified());
+    }
+
+    /// Regression: a client that hung up during a buffered budgeted call left the
+    /// charge with no receipt and no audit line. The abandoned call now gets a
+    /// `client_aborted` receipt, and the charge stands (the request may have gone out).
+    #[tokio::test]
+    async fn a_client_that_hangs_up_mid_call_still_gets_a_receipt() {
+        use mcpn_runtime::budget::OnExhaust;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    read_body_text(&mut sock).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        let (st, invoke) = budgeted(addr, "0.01", Some("0.05"), OnExhaust::Block, budget_file("budget-abort"));
+        let outcome = tokio::time::timeout(Duration::from_millis(300), post(&st, &invoke, CALL_ECHO.into())).await;
+        assert!(outcome.is_err(), "the client gave up before the upstream answered");
+        let seal = st.ledger.seal_for("alice").expect("the abandoned call has a receipt");
+        assert_eq!(seal.receipts.len(), 1, "exactly one receipt");
+        assert_eq!(seal.receipts[0]["decision"], "client_aborted");
+        assert_eq!(seal.receipts[0]["cost"], "0.01");
+        assert_eq!(spent_today(&st), "0.01");
+    }
+
     // --- startup config rules (fail closed) ---------------------------
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -2223,7 +2989,7 @@ mod tests {
     /// would trigger the ignored-key warning.
     #[test]
     fn known_keys_cover_every_config_field() {
-        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nreceipts_dir=\"a\"\nrevoked_jtis_file=\"a\"\nallowed_hosts=[]\nallowed_origins=[]\nallowed_paths=[]\nstream_idle_timeout_secs=1\nstream_max_secs=1\nmax_stream_bytes=1\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
+        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nreceipts_dir=\"a\"\nrevoked_jtis_file=\"a\"\ndelegation_max_depth=8\nbudget_file=\"a\"\nlockfile=\"a\"\nlock_pubkey=\"a\"\nallowed_hosts=[]\nmanifest_max_age_secs=60\nallowed_origins=[]\nallowed_paths=[]\nstream_idle_timeout_secs=1\nstream_max_secs=1\nmax_stream_bytes=1\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
         let cfg: Config = toml::from_str(sample).expect("sample parses into Config");
         assert!(cfg.resource_metadata_url.is_some());
         assert!(config_warnings(sample).is_empty(), "{:?}", config_warnings(sample));

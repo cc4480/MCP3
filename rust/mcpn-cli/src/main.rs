@@ -3,6 +3,8 @@
 //! Hand-rolled argv parsing (no extra deps): every subcommand accepts
 //! `--help`. Exit codes: 0 ok, 1 usage/runtime error, 2 invalid config.
 
+mod lock;
+
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -24,6 +26,8 @@ commands:
   audit-verify  verify the hash chain of audit log file(s)
   receipts-verify  verify a stored receipt chain against the issuer key
   revoke        revoke a token by id (server picks it up without a restart)
+  delegate      mint a narrower child token from a delegable parent
+  lock          pin an MCP server's tool manifest (create, --check, --approve)
   serve         validate config then run the sibling mcpn-core server
   proxy         validate config then run the sibling mcpn-proxy
 
@@ -40,6 +44,7 @@ usage: mcpn keygen [--priv PATH] [--pub PATH] [--format pem|raw] [--force]
 
 const MINT_HELP: &str = "mcpn mint - mint a scoped Ed25519 bearer token
 usage: mcpn mint --key PRIV [--cid ID] [--scope S]... [--ttl SECS] [--client NAME] [--aud AUD]
+                 [--may-act-actor A]... [--may-act-depth N] [--may-act-scopes S]...
 
   --key PRIV      issuer private key (PEM PKCS8 from keygen, or raw seed file)
   --cid ID        caller id claim (default: mcpn-cli)
@@ -51,7 +56,13 @@ usage: mcpn mint --key PRIV [--cid ID] [--scope S]... [--ttl SECS] [--client NAM
                   with a matching `jwt_audience` rejects tokens minted for
                   any other audience.
 
-Every token gets a random `jti`, printed on stderr, for `mcpn revoke`.";
+  --may-act-actor A   makes this token a delegable ROOT: actors it may be
+                  delegated to (exact, or a prefix ending in *; repeatable)
+  --may-act-depth N   deepest chain below this token (default 3)
+  --may-act-scopes S  scope ceiling for descendants (default: this token's scopes)
+
+Every token gets a random `jti`, printed on stderr, for `mcpn revoke`.
+Use `mcpn delegate` to mint a narrower child from a delegable token.";
 
 const CONFIG_CHECK_HELP: &str = "mcpn config-check - validate a proxy/core TOML config
 usage: mcpn config-check --config PATH [--kind proxy|core|auto]
@@ -328,7 +339,49 @@ fn cmd_mint(args: &[String]) -> i32 {
         eprintln!("error: --aud must not be empty");
         return 1;
     }
-    let (token, jti) = mint_token(&sk, cid, client, scopes, ttl, aud);
+    // Delegation: `--may-act-actor` makes the token a delegable ROOT (HARDENED_PROFILE
+    // section 5). Its envelope says who may be delegated to, the scope ceiling for
+    // descendants and how deep a chain may go.
+    let actors: Vec<String> = multi_opt(args, "--may-act-actor")
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let ceiling_arg: Vec<String> = multi_opt(args, "--may-act-scopes")
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let depth_arg = opt(args, "--may-act-depth");
+    let may_act = if actors.is_empty() {
+        if depth_arg.is_some() || !ceiling_arg.is_empty() {
+            eprintln!("error: --may-act-depth and --may-act-scopes need --may-act-actor");
+            return 1;
+        }
+        None
+    } else {
+        let max_depth = match depth_arg {
+            None => mcpn_auth::delegation::DEFAULT_ROOT_DEPTH,
+            Some(v) => match v.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!("error: --may-act-depth expects a whole number, got {:?}", v);
+                    return 1;
+                }
+            },
+        };
+        let ceiling = if ceiling_arg.is_empty() { scopes.clone() } else { ceiling_arg };
+        Some(mcpn_auth::delegation::MayAct { actors, scopes: ceiling, max_depth })
+    };
+    let (token, jti) = match mint_token(&sk, cid, client, scopes, ttl, aud, may_act) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
     println!("{}", token);
     // The token id, so the token can be revoked later with `mcpn revoke`. On
     // stderr so `TOKEN=$(mcpn mint ...)` still captures only the token.
@@ -337,7 +390,8 @@ fn cmd_mint(args: &[String]) -> i32 {
 }
 
 /// Mint a token with a fresh `jti` (so it can be revoked). Returns
-/// `(token, jti)`.
+/// `(token, jti)`. A delegable root (`may_act` set) is checked with the same
+/// rules a server applies, so an envelope that would be refused is refused here.
 fn mint_token(
     sk: &mcpn_auth::SigningKey,
     cid: String,
@@ -345,7 +399,8 @@ fn mint_token(
     scopes: Vec<String>,
     ttl: f64,
     aud: Option<String>,
-) -> (String, String) {
+    may_act: Option<mcpn_auth::delegation::MayAct>,
+) -> Result<(String, String), String> {
     let now = now_secs();
     let jti = mcpn_auth::random_jti();
     let claims = mcpn_auth::Claims {
@@ -356,8 +411,12 @@ fn mint_token(
         exp: now + ttl,
         jti: Some(jti.clone()),
         aud,
+        may_act,
+        ..Default::default()
     };
-    (mcpn_auth::sign_token(&claims, sk), jti)
+    mcpn_auth::delegation::validate(&claims, &mcpn_auth::delegation::Limits::default())
+        .map_err(|e| format!("the delegation envelope is not valid: {}", e))?;
+    Ok((mcpn_auth::sign_token(&claims, sk), jti))
 }
 
 const REVOKE_HELP: &str = "mcpn revoke - revoke a token by id
@@ -491,11 +550,13 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
         "resource_metadata_url", "stream_idle_timeout_secs", "stream_max_secs",
         "max_stream_bytes", "allowed_origins", "allowed_paths", "receipts_dir",
         "revoked_jtis_file", "allowed_hosts",
+        "delegation_max_depth", "budget_file", "manifest_max_age_secs",
     ];
     let known_core = [
         "listen", "scope", "rate", "burst", "audit_log", "pubkey", "jwks_url", "jwt_issuer",
         "jwt_audience", "tls_cert", "tls_key", "tool_scopes", "resource_metadata_url",
         "revoked_jtis_file",
+        "delegation_max_depth",
     ];
     let known = if kind == "proxy" { &known_proxy[..] } else { &known_core[..] };
     for k in t.keys() {
@@ -556,16 +617,26 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
         }
     }
 
-    // [tool_scopes]: table of tool -> scope strings.
+    // [tool_scopes]: tool -> a scope string, or a table with cost metadata (HARDENED_PROFILE section 3).
     if let Some(ts) = v.get("tool_scopes") {
         match ts.as_table() {
             Some(map) => {
                 for (tool, scope) in map {
-                    match scope.as_str() {
-                        Some(s) if !s.is_empty() => {}
+                    match scope {
+                        toml::Value::String(s) if !s.is_empty() => {}
+                        toml::Value::Table(_) => {
+                            // The same deserializer the proxy uses, so the rules cannot drift apart.
+                            if let Err(e) = <mcpn_runtime::budget::ToolSpec as serde::Deserialize>::deserialize(scope.clone()) {
+                                errors.push(ConfigError::new(
+                                    &format!("tool_scopes.{}", tool),
+                                    "a table with required_scope and cost fields (cost_per_call, daily_budget, on_budget_exhaust)",
+                                    e.to_string(),
+                                ));
+                            }
+                        }
                         _ => errors.push(ConfigError::new(
                             &format!("tool_scopes.{}", tool),
-                            "non-empty scope string",
+                            "non-empty scope string or a cost table",
                             scope.to_string(),
                         )),
                     }
@@ -589,6 +660,12 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
                 "absolute http(s) URL",
                 u,
             ));
+        }
+    }
+
+    if let Some(d) = v.get("delegation_max_depth") {
+        if !matches!(d, toml::Value::Integer(n) if *n >= 1 && *n <= 32) {
+            errors.push(ConfigError::new("delegation_max_depth", "integer 1 to 32", d.to_string()));
         }
     }
 
@@ -834,6 +911,130 @@ fn cmd_doctor(args: &[String]) -> i32 {
     }
 }
 
+// --- delegate ---
+
+const DELEGATE_HELP: &str = "mcpn delegate - mint a narrower child token from a delegable parent
+usage: mcpn delegate --key PRIV --parent TOKEN --actor ACTOR --scope S [--scope S]...
+                     [--ttl SECS] [--max-depth N] [--delegation-max-depth N]
+                     [--revoked-jtis-file FILE]
+
+  --key PRIV                issuer private key; the parent must verify under it
+  --parent TOKEN            the parent token, or @FILE to read it from a file
+  --actor ACTOR             the actor this child is for, e.g. agent:planner; it
+                            must match the parent's may_act.actors
+  --scope S                 scope the child receives; repeatable, comma-separated.
+                            The parent must hold it, and it must be in may_act.scopes
+  --ttl SECS                lifetime (default: as long as the parent). A child
+                            may not outlive its parent
+  --max-depth N             levels allowed below the child (default: as far as the
+                            lineage allows); may only narrow
+  --delegation-max-depth N  the chain-depth limit the server will accept (default 8,
+                            at most 32); the child is refused beyond it
+  --revoked-jtis-file FILE  refuse a parent, or any ancestor, listed as revoked
+
+prints the child token on stdout and its jti on stderr.";
+
+/// Revoked ids from a file, one per line with `#` comments: the same format the
+/// server reads. A missing file revokes nothing.
+fn load_revoked(path: &str) -> Result<std::collections::HashSet<String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(format!("cannot read {}: {}", path, e)),
+    };
+    Ok(text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+/// Derive and sign the child token. Returns `(token, jti)`.
+fn delegate_token(args: &[String]) -> Result<(String, String), String> {
+    let key = opt(args, "--key").ok_or("missing --key PRIV")?;
+    let parent_arg = opt(args, "--parent").ok_or("missing --parent TOKEN (or @FILE)")?;
+    let parent_text = match parent_arg.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {}", path, e))?
+            .trim()
+            .to_string(),
+        None => parent_arg.trim().to_string(),
+    };
+    let actor = opt(args, "--actor").ok_or("missing --actor (for example agent:planner)")?;
+    let scopes: Vec<String> = multi_opt(args, "--scope")
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if scopes.is_empty() {
+        return Err("missing --scope: a delegated token must name the scopes it receives".into());
+    }
+    let ttl = match opt(args, "--ttl") {
+        Some(v) => Some(v.parse::<f64>().map_err(|_| format!("--ttl expects seconds, got {:?}", v))?),
+        None => None,
+    };
+    let max_depth = match opt(args, "--max-depth") {
+        Some(v) => Some(v.parse::<u32>().map_err(|_| format!("--max-depth expects a whole number, got {:?}", v))?),
+        None => None,
+    };
+    let limit = match opt(args, "--delegation-max-depth") {
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| format!("--delegation-max-depth expects a whole number, got {:?}", v))?,
+        None => mcpn_auth::delegation::DEFAULT_MAX_DEPTH,
+    };
+    if limit == 0 || limit > mcpn_auth::delegation::HARD_MAX_DEPTH {
+        return Err(format!(
+            "--delegation-max-depth must be between 1 and {}",
+            mcpn_auth::delegation::HARD_MAX_DEPTH
+        ));
+    }
+
+    let seed = load_seed(&key)?;
+    let sk = mcpn_auth::SigningKey::from_bytes(&seed);
+    let now = now_secs();
+    // The parent must be a token this issuer minted and that is still valid,
+    // checked the way a server checks it.
+    let parent = mcpn_auth::verify_token(&parent_text, &sk.verifying_key(), now, 60.0)
+        .map_err(|e| format!("the parent token did not verify under this issuer key: {}", e))?;
+    if let Some(file) = opt(args, "--revoked-jtis-file") {
+        let revoked = load_revoked(&file)?;
+        if let Some(id) = parent.lineage_ids().find(|id| revoked.contains(*id)) {
+            return Err(format!("the parent token, or one of its ancestors ({}), is revoked", id));
+        }
+    }
+
+    let req = mcpn_auth::delegation::ChildRequest { actor, scopes, ttl, max_depth };
+    let child = mcpn_auth::delegation::derive_child(
+        &parent,
+        &req,
+        now,
+        &mcpn_auth::delegation::Limits { max_depth: limit },
+    )
+    .map_err(|e| e.to_string())?;
+    let jti = child.jti.clone().unwrap_or_default();
+    Ok((mcpn_auth::sign_token(&child, &sk), jti))
+}
+
+fn cmd_delegate(args: &[String]) -> i32 {
+    if args.is_empty() || flag(args, "--help") || flag(args, "-h") {
+        println!("{}", DELEGATE_HELP);
+        return if args.is_empty() { 1 } else { 0 };
+    }
+    match delegate_token(args) {
+        Ok((token, jti)) => {
+            println!("{}", token);
+            eprintln!("jti: {}", jti);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
 // --- audit-verify ---
 
 fn cmd_audit_verify(args: &[String]) -> i32 {
@@ -1044,6 +1245,8 @@ fn main() {
         "audit-verify" => cmd_audit_verify(&rest),
         "receipts-verify" => cmd_receipts_verify(&rest),
         "revoke" => cmd_revoke(&rest),
+        "delegate" => cmd_delegate(&rest),
+        "lock" => lock::cmd_lock(&rest),
         "serve" => cmd_spawn(&rest, "core", "MCPN_CORE_BIN", "mcpn-core"),
         "proxy" => cmd_spawn(&rest, "proxy", "MCPN_PROXY_BIN", "mcpn-proxy"),
         "--help" | "-h" | "help" => {
@@ -1110,12 +1313,117 @@ mod tests {
         }
     }
 
+    /// A delegated chain as an operator runs it: narrowing at mint, every kind
+    /// of widening refused, the lineage and server depth limits, a revoked
+    /// ancestor, and a plain token that cannot delegate at all.
+    #[test]
+    fn delegate_narrows_and_refuses_widening_revoked_and_too_deep() {
+        let dir = scratch_dir("delegate");
+        let seed = [11u8; 32];
+        let keyfile = dir.join("issuer.key");
+        std::fs::write(&keyfile, URL_SAFE_NO_PAD.encode(seed)).unwrap();
+        let sk = mcpn_auth::SigningKey::from_bytes(&seed);
+        let vk = sk.verifying_key();
+        let envelope = mcpn_auth::delegation::MayAct {
+            actors: vec!["agent:*".into()],
+            scopes: vec!["read".into(), "write".into()],
+            max_depth: 2,
+        };
+        let (root, root_jti) = mint_token(
+            &sk,
+            "alice".into(),
+            None,
+            vec!["read".into(), "write".into()],
+            600.0,
+            None,
+            Some(envelope),
+        )
+        .unwrap();
+        let rootfile = dir.join("root.txt");
+        std::fs::write(&rootfile, &root).unwrap();
+        let kf = keyfile.to_str().unwrap().to_string();
+        let argv = |extra: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = vec!["--key".into(), kf.clone()];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let root_ref = format!("@{}", rootfile.to_str().unwrap());
+        let r = root_ref.as_str();
+
+        // Narrowing: a subset of the scopes, for a permitted actor.
+        let (child, child_jti) = delegate_token(&argv(&["--parent", r, "--actor", "agent:planner", "--scope", "read"]))
+            .expect("a subset for a permitted actor delegates");
+        let c = mcpn_auth::verify_token(&child, &vk, now_secs(), 60.0).expect("the child verifies");
+        assert_eq!(c.scopes, vec!["read"]);
+        assert_eq!(c.act, vec!["agent:planner"]);
+        assert_eq!(c.anc, vec![root_jti.clone()]);
+        assert_eq!(c.dep, 1);
+        assert_eq!(c.jti.as_deref(), Some(child_jti.as_str()));
+        assert_eq!(c.cid, "alice", "the accountable principal is inherited");
+
+        // Widening, in each way it can be attempted, is refused.
+        let e = delegate_token(&argv(&["--parent", r, "--actor", "agent:planner", "--scope", "admin"])).unwrap_err();
+        assert!(e.contains("not held"), "{}", e);
+        let e = delegate_token(&argv(&["--parent", r, "--actor", "human:bob", "--scope", "read"])).unwrap_err();
+        assert!(e.contains("not permitted"), "{}", e);
+        let e = delegate_token(&argv(&["--parent", r, "--actor", "agent:planner", "--scope", "read", "--ttl", "99999"])).unwrap_err();
+        assert!(e.contains("outlive"), "{}", e);
+
+        // A second level, then a third that the envelope's max_depth (2) forbids.
+        let (grand, _) = delegate_token(&argv(&["--parent", child.as_str(), "--actor", "agent:worker", "--scope", "read"]))
+            .expect("the second level is within max_depth");
+        let g = mcpn_auth::verify_token(&grand, &vk, now_secs(), 60.0).unwrap();
+        assert_eq!(g.act, vec!["agent:planner", "agent:worker"]);
+        assert_eq!(g.anc.len(), 2);
+        let e = delegate_token(&argv(&["--parent", grand.as_str(), "--actor", "agent:x", "--scope", "read"])).unwrap_err();
+        assert!(e.contains("lineage limit"), "{}", e);
+
+        // The server's own limit applies too, separately from the envelope.
+        let e = delegate_token(&argv(&[
+            "--parent", child.as_str(), "--actor", "agent:worker", "--scope", "read", "--delegation-max-depth", "1",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("exceeds the limit"), "{}", e);
+        assert!(delegate_token(&argv(&["--parent", r, "--actor", "agent:a", "--scope", "read", "--delegation-max-depth", "0"])).is_err());
+
+        // A revoked ancestor refuses every descendant, however deep.
+        let revoked = dir.join("revoked.txt");
+        std::fs::write(&revoked, format!("# lost laptop\n{}\n", root_jti)).unwrap();
+        let rv = revoked.to_str().unwrap();
+        let e = delegate_token(&argv(&[
+            "--parent", grand.as_str(), "--actor", "agent:worker", "--scope", "read", "--revoked-jtis-file", rv,
+        ]))
+        .unwrap_err();
+        assert!(e.contains("revoked"), "{}", e);
+
+        // A parent that this issuer did not sign is refused.
+        let other = dir.join("other.key");
+        std::fs::write(&other, URL_SAFE_NO_PAD.encode([12u8; 32])).unwrap();
+        let e = delegate_token(&[
+            "--key".into(), other.to_str().unwrap().into(),
+            "--parent".into(), r.into(), "--actor".into(), "agent:a".into(), "--scope".into(), "read".into(),
+        ])
+        .unwrap_err();
+        assert!(e.contains("did not verify"), "{}", e);
+
+        // A plain token, minted without may_act, cannot be delegated from.
+        let (plain, _) = mint_token(&sk, "alice".into(), None, vec!["read".into()], 600.0, None, None).unwrap();
+        let e = delegate_token(&argv(&["--parent", plain.as_str(), "--actor", "agent:a", "--scope", "read"])).unwrap_err();
+        assert!(e.contains("not delegable"), "{}", e);
+
+        // And a root whose envelope would be refused by a server is refused at mint.
+        let bad = mcpn_auth::delegation::MayAct { actors: vec!["agent:*".into()], scopes: vec!["admin".into()], max_depth: 1 };
+        let e = mint_token(&sk, "alice".into(), None, vec!["read".into()], 600.0, None, Some(bad)).unwrap_err();
+        assert!(e.contains("envelope"), "{}", e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn minted_tokens_carry_a_unique_jti_and_the_audience() {
         let sk = mcpn_auth::SigningKey::from_bytes(&[5u8; 32]);
         let vk = sk.verifying_key();
-        let (t1, j1) = mint_token(&sk, "alice".into(), None, vec!["s".into()], 60.0, Some("mcpn-prod".into()));
-        let (_, j2) = mint_token(&sk, "alice".into(), None, vec!["s".into()], 60.0, None);
+        let (t1, j1) = mint_token(&sk, "alice".into(), None, vec!["s".into()], 60.0, Some("mcpn-prod".into()), None).unwrap();
+        let (_, j2) = mint_token(&sk, "alice".into(), None, vec!["s".into()], 60.0, None, None).unwrap();
         assert_ne!(j1, j2);
         assert_eq!(j1.len(), 32);
         let claims = mcpn_auth::verify_token(&t1, &vk, now_secs(), 0.0).expect("verifies");
@@ -1130,7 +1438,7 @@ mod tests {
         let file = dir.join("revoked.txt");
         let f = file.to_str().unwrap();
         let sk = mcpn_auth::SigningKey::from_bytes(&[5u8; 32]);
-        let (token, jti) = mint_token(&sk, "alice".into(), None, vec![], 60.0, None);
+        let (token, jti) = mint_token(&sk, "alice".into(), None, vec![], 60.0, None, None).unwrap();
 
         assert_eq!(revoke(f, &token).unwrap(), jti, "from the token itself");
         assert_eq!(revoke(f, "abc123").unwrap(), "abc123", "from a bare id");
@@ -1142,7 +1450,7 @@ mod tests {
         assert!(revoke(f, "not.a.token").is_err());
         // A token with no jti cannot be revoked individually.
         let no_jti = mcpn_auth::sign_token(
-            &mcpn_auth::Claims { cid: "x".into(), client: None, scopes: vec![], nbf: 0.0, exp: 1.0, jti: None, aud: None },
+            &mcpn_auth::Claims { cid: "x".into(), client: None, scopes: vec![], nbf: 0.0, exp: 1.0, jti: None, aud: None, ..Default::default() },
             &sk,
         );
         assert!(revoke(f, &no_jti).unwrap_err().contains("no jti"));
@@ -1204,6 +1512,36 @@ mod tests {
         assert_eq!(cmd_receipts_verify(&[chain.to_str().unwrap().into()]), 1);
         assert_eq!(cmd_receipts_verify(&a(&[])), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cost-table form of `[tool_scopes]` is checked with the proxy's own rules.
+    #[test]
+    fn config_check_validates_the_cost_table_form() {
+        let good: toml::Value = toml::from_str(
+            "upstream = \"http://x\"
+pubkey = \"k\"
+[tool_scopes]
+             search = { required_scope = \"mcp:tools:search\", cost_per_call = 0.01, daily_budget = 5.00, on_budget_exhaust = \"block\" }
+             echo = \"mcp:tools:invoke\"
+",
+        )
+        .unwrap();
+        let (errors, _) = validate("proxy", &good);
+        assert!(errors.is_empty(), "{:?}", errors.iter().map(|e| &e.field).collect::<Vec<_>>());
+
+        let bad: toml::Value = toml::from_str(
+            "upstream = \"http://x\"
+pubkey = \"k\"
+[tool_scopes]
+             search = { cost_per_call = -1 }
+             other = 7
+",
+        )
+        .unwrap();
+        let (errors, _) = validate("proxy", &bad);
+        let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
+        assert!(fields.contains(&"tool_scopes.search"), "{:?}", fields);
+        assert!(fields.contains(&"tool_scopes.other"), "{:?}", fields);
     }
 
     #[test]

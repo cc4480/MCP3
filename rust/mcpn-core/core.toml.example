@@ -21,16 +21,23 @@ pubkey = "issuer_pub.pem"
 # Mint a token with: mcpn mint --key issuer.key --cid demo --ttl 3600 --aud mcpn-core
 # jwt_audience = "mcpn-core"   # with a local pubkey: only tokens minted with this
 #                              # --aud are accepted (a warning is printed if unset)
-# Revoke a token while the server runs: `mcpn revoke --file revoked.txt <jti|token>`
-# revoked_jtis_file = "revoked.txt"
 
-# --- per-tool scopes: proxy feature, ignored by mcpn-core ---
-# mcpn-core enforces the single `scope` above for every tool. For
-# per-tool scopes (echo vs exec, ...), put this server behind mcpn-proxy
-# and set [tool_scopes] in proxy.toml instead:
-# [tool_scopes]
-# echo = "mcp:tools:invoke"
-# exec = "mcp:tools:exec"
+# --- revocation and delegation (HARDENED_PROFILE section 5) ---
+# Revoke a token while the server runs: `mcpn revoke --file revoked.txt <jti|token>`.
+# Read this file while the server runs (re-read within about 2 seconds). A
+# revoked token is refused, and so is a delegated token with any revoked
+# ancestor, so revoking a root revokes every child. Without this line, the
+# server does not honour revocations at all.
+# revoked_jtis_file = "revoked.txt"
+# Longest delegation chain accepted, 1 to 32. Deeper tokens are refused.
+# Default 8.
+# delegation_max_depth = 8
+
+# Not read by mcpn-core: per-tool scopes ([tool_scopes]), cost budgets
+# (budget_file) and manifest pinning (lockfile, lock_pubkey). mcpn-core warns
+# about them and ignores them. For those, put this server behind mcpn-proxy and
+# set them in proxy.toml (see rust/mcpn-proxy/proxy.toml.example). mcpn-core
+# enforces the single `scope` above for every tool.
 
 # RFC 9728 protected-resource metadata URL, advertised in the
 # `WWW-Authenticate` header on 401/403. The document is hosted elsewhere.

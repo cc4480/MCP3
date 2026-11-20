@@ -1,0 +1,96 @@
+{
+  "approvals": [
+    {
+      "at": "2026-11-20T14:28:21.060Z",
+      "by": "fixture-regen",
+      "changes": [
+        {
+          "change": "added",
+          "to": {
+            "description_sha256": "sha256:b6314dae51f0e9e5ffb54e45eec371c8bc6e8241a3a54d3ebb50a46e75b0db9d",
+            "input_schema_sha256": "sha256:efddc7bd8bbcef73a14eb1ace1ffdaec81e518ef1e13c1e9271d0b8acb694a49"
+          },
+          "tool": "admin"
+        },
+        {
+          "change": "added",
+          "to": {
+            "description_sha256": "sha256:59ce1dd7122e958c9f5b72a5e8ab65165170eac814482629cc4d2dec23619cb8",
+            "input_schema_sha256": "sha256:559ac0d4bed5bfae28812d4ed0f1679dc7130b513e296c4195e32a46866932f3"
+          },
+          "tool": "echo"
+        },
+        {
+          "change": "added",
+          "to": {
+            "description_sha256": "sha256:313e0376dbd4f9952165112f468341626b643d26c2311b6e8b76e9cbd3600f3d",
+            "input_schema_sha256": "sha256:b7484bd45dcb6b138c3f035ed7bf8daa6e79ec13c969b9f7d92f8b9460096e45"
+          },
+          "tool": "scale"
+        }
+      ],
+      "prev": "GENESIS",
+      "seq": 1
+    }
+  ],
+  "generated_at_ms": 1795184901060,
+  "issuer_pub": "GYKVnAhiWz-ve2Vdzl4uWUO-k3qDCz81jJdf_8EOFKM",
+  "server": {
+    "fingerprint": "sha256:0c0bb6f2185a0e429d147a1f83ada3a4928d856c7ed2a4fa9b1d48814dd915da",
+    "name": "fixture-upstream"
+  },
+  "sig": "GfLxt6SXOzwyH2MMQ0RfLE0lc6lzUhb6wqi3Dl0l34BnpN5aNbCyPOd2aSpPXPGBj04Rrt9tyn19ygycomFEAw",
+  "tools": [
+    {
+      "approved_at": "2026-11-20T14:28:21.060Z",
+      "approved_by": "fixture-regen",
+      "description": "Administrative no-op",
+      "description_sha256": "sha256:b6314dae51f0e9e5ffb54e45eec371c8bc6e8241a3a54d3ebb50a46e75b0db9d",
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "input_schema_sha256": "sha256:efddc7bd8bbcef73a14eb1ace1ffdaec81e518ef1e13c1e9271d0b8acb694a49",
+      "name": "admin"
+    },
+    {
+      "approved_at": "2026-11-20T14:28:21.060Z",
+      "approved_by": "fixture-regen",
+      "description": "Echo the message back",
+      "description_sha256": "sha256:59ce1dd7122e958c9f5b72a5e8ab65165170eac814482629cc4d2dec23619cb8",
+      "input_schema": {
+        "properties": {
+          "msg": {
+            "maxLength": 100,
+            "type": "string"
+          }
+        },
+        "required": [
+          "msg"
+        ],
+        "type": "object"
+      },
+      "input_schema_sha256": "sha256:559ac0d4bed5bfae28812d4ed0f1679dc7130b513e296c4195e32a46866932f3",
+      "name": "echo"
+    },
+    {
+      "approved_at": "2026-11-20T14:28:21.060Z",
+      "approved_by": "fixture-regen",
+      "description": "Scale a ratio",
+      "description_sha256": "sha256:313e0376dbd4f9952165112f468341626b643d26c2311b6e8b76e9cbd3600f3d",
+      "input_schema": {
+        "properties": {
+          "ratio": {
+            "default": 1.25,
+            "minimum": 0.5,
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "input_schema_sha256": "sha256:b7484bd45dcb6b138c3f035ed7bf8daa6e79ec13c969b9f7d92f8b9460096e45",
+      "name": "scale"
+    }
+  ],
+  "v": "mcp3.lock.v1"
+}

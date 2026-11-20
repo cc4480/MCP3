@@ -31,6 +31,16 @@ pub const EVENT_DENY_ORIGIN: &str = "deny_origin";
 /// `Host` header not in `allowed_hosts` (the other half of DNS-rebinding
 /// protection: a rebound request still carries the attacker's hostname).
 pub const EVENT_DENY_HOST: &str = "deny_host";
+/// A call was refused because its cost budget is exhausted (`on_budget_exhaust = "block"`).
+pub const EVENT_DENY_BUDGET: &str = "deny_budget";
+/// A budgeted call could not be recorded (journal not writable), so it was not made.
+/// Distinct from `deny_budget`, which means the budget itself said no.
+pub const EVENT_BUDGET_UNAVAILABLE: &str = "budget_unavailable";
+/// A call went ahead although its cost budget is exhausted (`on_budget_exhaust = "warn"`).
+pub const EVENT_BUDGET_WARN: &str = "budget_warn";
+/// A `tools/call` for a tool that is not in the lockfile, has drifted from its pinned
+/// definition, or cannot be checked yet (no manifest seen). HARDENED_PROFILE section 4.
+pub const EVENT_DENY_PINNED: &str = "deny_pinned";
 /// Request path not in `allowed_paths`.
 pub const EVENT_DENY_PATH: &str = "deny_path";
 /// HTTP method other than GET, POST or DELETE.
@@ -159,6 +169,15 @@ impl Ops {
             .as_ref()
             .map(|s| s.shared.critical_dropped.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    /// Check, now, whether the audit log can be opened for writing, and set the
+    /// sink's health flag to match (readiness; see `BudgetStore::probe`).
+    pub fn probe_audit(&self) -> bool {
+        let (Some(path), Some(sink)) = (&self.audit_log, &self.sink) else { return true };
+        let ok = crate::storage_writable(path);
+        sink.shared.unhealthy.store(!ok, Ordering::Relaxed);
+        ok
     }
 
     /// Audit records that could not be written to disk.

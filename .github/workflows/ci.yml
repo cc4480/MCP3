@@ -55,3 +55,16 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install cryptography
       - run: python live_drive.py
+
+  ts-verifier:
+    # Independent TypeScript verifier (verifiers/ts): node:crypto only, nothing to install.
+    # Its interop tests skip here because MCPN_BIN_DIR is not set in this job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: node --test
+        working-directory: verifiers/ts
+        run: node --test

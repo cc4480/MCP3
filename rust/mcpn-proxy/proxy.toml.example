@@ -1,4 +1,8 @@
 # mcpn-proxy configuration
+#
+# TOML rule: after a [table] header, every key belongs to that table. Every
+# top-level key must therefore come before [tool_scopes], which is the last
+# table in this file. Keep it that way when you add keys.
 listen = "127.0.0.1:8090"
 upstream = "http://127.0.0.1:8000"
 pubkey = "issuer_pub.pem"
@@ -18,20 +22,31 @@ pubkey = "issuer_pub.pem"
 # 5 s timeout, cached for 5 min, and re-fetched at most once per 10 s, and only
 # when a token names a key id we do not hold. Tokens need a non-empty `sub`.
 
+# Delegation (HARDENED_PROFILE section 5): the longest delegation chain this
+# proxy accepts, 1 to 32. Deeper tokens are refused. Default 8.
+# delegation_max_depth = 8
+
 # RFC 9728 protected-resource metadata URL, advertised in the
 # `WWW-Authenticate` header on 401/403 so MCP clients can discover how to get
 # a token. The document is hosted elsewhere; the proxy does not serve it.
 # resource_metadata_url = "https://mcp.example.com/.well-known/oauth-protected-resource"
 scope = "mcp:tools:invoke"
 
-# Per-tool scopes: calls to the named tool require that scope instead of
-# the default `scope` above. Unknown tools fall back to the default scope.
-# JSON-RPC batch arrays and any body the proxy cannot parse strictly (BOM,
-# UTF-16, NaN, duplicate keys, nesting > 128, tools/call without a string
-# name) are rejected with 400, never forwarded (fail-closed).
-[tool_scopes]
-echo = "mcp:tools:invoke"
-# exec = "mcp:tools:exec"
+# Cost budgets (HARDENED_PROFILE section 3). Required when any tool has a
+# daily_budget: a budget that resets on every restart is not a budget, so the
+# proxy refuses to start without it. Give one proxy process one file: a
+# `<file>.lock` is held while it runs, and a second process is refused.
+# budget_file = "budgets.jsonl"
+
+# Manifest pinning (HARDENED_PROFILE section 4). Create and approve the lock with
+#   mcpn lock --endpoint http://127.0.0.1:8000/mcp --key issuer.key --approved-by NAME
+# The lock must verify under lock_pubkey (default: pubkey), or the proxy will not
+# start. It is read at startup, so restart the proxy after approving a change.
+# lockfile = "mcp3.lock"
+# lock_pubkey = "issuer_pub.pem"
+# How long a verified tool manifest may go without a fresh tools/list before
+# calls are refused (1 to 86400 seconds, default 60). See HARDENED_PROFILE section 4.
+# manifest_max_age_secs = 60
 
 # TLS (recommended for any remote deployment). Set both or neither: one
 # without the other is an error, never a silent fall back to plaintext.
@@ -119,3 +134,22 @@ connect_timeout_secs = 10
 # receipts_dir = "receipts"
 # Stamped on every receipt; bump when the policy changes.
 # policy_version = "2026-11-14.1"
+
+# --- Per-tool scopes and cost (must stay the LAST table in this file) ---
+# Calls to the named tool require that scope instead of the default `scope`
+# above. Unknown tools fall back to the default scope. JSON-RPC batch arrays
+# and any body the proxy cannot parse strictly (BOM, UTF-16, NaN, duplicate
+# keys, nesting > 128, tools/call without a string name) are rejected with 400,
+# never forwarded (fail-closed).
+[tool_scopes]
+echo = "mcp:tools:invoke"
+# exec = "mcp:tools:exec"
+
+# A tool with cost. Uncomment to charge per call. The table form replaces the
+# plain `name = "scope"` form for that same tool (a tool can appear only once).
+# Needs budget_file set above when daily_budget is used.
+# [tool_scopes.search]
+# required_scope = "mcp:tools:search"  # optional: without it the default scope applies
+# cost_per_call = 0.01                 # exact decimal, at most 6 decimal places; must be > 0 with daily_budget
+# daily_budget = 5.00                  # optional: without it, spend is recorded but never limited
+# on_budget_exhaust = "block"          # block (default: 429 past the budget) | warn (the call goes ahead and is audited as budget_warn)

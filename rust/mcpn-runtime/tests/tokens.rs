@@ -20,7 +20,7 @@ fn mint(sk: &mcpn_auth::SigningKey, aud: Option<&str>, jti: Option<&str>) -> Str
             nbf: now - 10.0,
             exp: now + 300.0,
             jti: jti.map(|s| s.to_string()),
-            aud: aud.map(|s| s.to_string()),
+            aud: aud.map(|s| s.to_string()), ..Default::default()
         },
         sk,
     )
@@ -101,4 +101,24 @@ async fn the_in_process_denylist_still_works() {
     assert!(auth.verify(&t).await.is_none());
     assert!(auth.undeny_jti("jti-1"));
     assert!(auth.verify(&t).await.is_some());
+}
+
+/// Regression: expiry used to carry the 60 s clock-skew allowance, so a token was
+/// accepted for up to a minute after it had expired.
+#[tokio::test]
+async fn a_token_is_refused_at_its_expiry_not_a_minute_later() {
+    let (sk, vk) = mcpn_auth::generate_keypair();
+    let auth = AuthState::ed25519(vk);
+    let now = now_secs();
+    let expired = mcpn_auth::sign_token(
+        &mcpn_auth::Claims {
+            cid: "alice".into(),
+            scopes: vec!["mcp:tools:invoke".into()],
+            nbf: now - 100.0,
+            exp: now - 2.0,
+            ..Default::default()
+        },
+        &sk,
+    );
+    assert!(auth.verify(&expired).await.is_none(), "expired two seconds ago");
 }

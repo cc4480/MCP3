@@ -221,6 +221,8 @@ pub struct AuthState {
     /// For local Ed25519 tokens: the audience they must have been minted for.
     /// (JWTs are checked against the audience inside the JWT verifier.)
     audience: Option<String>,
+    /// Delegation limits applied to every token (`delegation_max_depth`).
+    limits: mcpn_auth::delegation::Limits,
 }
 
 impl AuthState {
@@ -230,6 +232,7 @@ impl AuthState {
             denied_jtis: Mutex::new(HashSet::new()),
             revocations: None,
             audience: None,
+            limits: Default::default(),
         }
     }
 
@@ -272,6 +275,7 @@ impl AuthState {
             denied_jtis: Mutex::new(HashSet::new()),
             revocations: None,
             audience: None,
+            limits: Default::default(),
         }
     }
 
@@ -309,14 +313,29 @@ impl AuthState {
                 return None;
             }
         }
-        if let Some(jti) = claims.jti.as_deref() {
-            if self.denied_jtis.lock().unwrap_or_else(|e| e.into_inner()).contains(jti) {
+        // Delegation: a token that uses it must be internally consistent (this
+        // also refuses a `cnf` proof-of-possession claim, which this server
+        // cannot check), and it is refused when ANY id in its lineage is
+        // revoked: its own `jti` or an ancestor's. Revoking a parent therefore
+        // invalidates every descendant, live, with no restart.
+        if mcpn_auth::delegation::validate(&claims, &self.limits).is_err() {
+            return None;
+        }
+        for id in claims.lineage_ids() {
+            if self.denied_jtis.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
                 return None;
             }
-            if self.revocations.as_ref().map_or(false, |r| r.is_revoked(jti)) {
+            if self.revocations.as_ref().map_or(false, |r| r.is_revoked(id)) {
                 return None;
             }
         }
         Some(claims)
+    }
+
+    /// Longest delegation chain this server accepts (`delegation_max_depth`,
+    /// 1 to 32). Callers validate the range before calling.
+    pub fn with_delegation_max_depth(mut self, max_depth: u32) -> Self {
+        self.limits = mcpn_auth::delegation::Limits { max_depth };
+        self
     }
 }

@@ -16,4 +16,5 @@ thiserror = "1"
 
 [dev-dependencies]
 jsonwebtoken = "9"
+toml = "0.8"
 tokio = { workspace = true }

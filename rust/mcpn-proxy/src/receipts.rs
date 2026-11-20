@@ -141,6 +141,17 @@ impl ReceiptLedger {
         !self.unhealthy.load(Ordering::Relaxed)
     }
 
+    /// Check, now, whether the receipts directory can be written, and set the
+    /// health flag to match (see `BudgetStore::probe`: readiness must not stay
+    /// degraded after the disk recovers when no call arrives to clear it). A failed
+    /// receipt never advanced a chain, so clearing a stale failure hides nothing.
+    pub fn probe(&self) -> bool {
+        let Some(dir) = &self.dir else { return true };
+        let ok = mcpn_runtime::storage_writable(&dir.join("chain"));
+        self.unhealthy.store(!ok, Ordering::Relaxed);
+        ok
+    }
+
     pub fn write_errors(&self) -> u64 {
         self.write_errors.load(Ordering::Relaxed)
     }
@@ -187,6 +198,22 @@ impl ReceiptLedger {
         decision: &str,
         cost: Option<String>,
     ) -> Option<serde_json::Value> {
+        self.emit_act(cid, &[], tool, args_hash, result_hash, decision, cost)
+    }
+
+    /// [`emit`](Self::emit) for a call made under a delegated token: `act` is the
+    /// token's actor chain (outermost first), recorded in the receipt so an audit
+    /// can see who stood behind the call (HARDENED_PROFILE section 5).
+    pub fn emit_act(
+        &self,
+        cid: &str,
+        act: &[String],
+        tool: &str,
+        args_hash: String,
+        result_hash: String,
+        decision: &str,
+        cost: Option<String>,
+    ) -> Option<serde_json::Value> {
         let sk = self.sk.as_ref()?;
         let chain = self.chain_for(cid)?;
         let mut c = chain.lock().ok()?;
@@ -216,7 +243,7 @@ impl ReceiptLedger {
         let fields = ReceiptFields {
             ts_ms: Self::now_ms(),
             cid: cid.to_string(),
-            act: Vec::new(),
+            act: act.to_vec(),
             tool: tool.to_string(),
             args_hash,
             result_hash,
@@ -528,6 +555,18 @@ mod tests {
         assert!(emit(&l, "alice", "allow").is_some());
         assert!(l.healthy());
         assert!(l.render_metrics().contains("mcpn_receipts_healthy 1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: readiness stayed degraded after the receipts directory recovered.
+    #[test]
+    fn a_readiness_probe_clears_a_stale_failure() {
+        let dir = temp_dir("probe");
+        let l = ReceiptLedger::new(key(), "p".into()).with_dir(dir.clone()).unwrap();
+        l.fail();
+        assert!(!l.healthy());
+        assert!(l.probe(), "the directory is writable");
+        assert!(l.healthy(), "no receipt was needed to recover");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

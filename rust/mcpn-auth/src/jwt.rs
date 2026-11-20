@@ -65,6 +65,14 @@ pub fn verify_jwt(
         .filter(|s| !s.is_empty())
         .ok_or(AuthError::BadFormat)?
         .to_string();
+    // Delegation claims in an IdP's JWT (RFC 8693 `act` / `may_act`, or our own
+    // `anc` / `dep`) are not interpreted by this verifier: it cannot check the
+    // chain behind them, and ignoring a constraint is not an option. Refuse.
+    for name in ["act", "may_act", "anc", "dep"] {
+        if claims.get(name).is_some() {
+            return Err(AuthError::UnsupportedClaim(name.to_string()));
+        }
+    }
     Ok(Claims {
         cid,
         client: None,
@@ -77,6 +85,10 @@ pub fn verify_jwt(
             .map(|s| s.to_string()),
         // `jsonwebtoken` has already enforced `aud` against the configured audience.
         aud: None,
+        // Carried so the server can refuse a proof-of-possession token it
+        // cannot verify (`delegation::validate`), never accept it as a bearer.
+        cnf: claims.get("cnf").cloned(),
+        ..Default::default()
     })
 }
 
