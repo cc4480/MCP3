@@ -93,6 +93,28 @@ async fn revoking_an_ancestor_kills_every_descendant_without_a_restart() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// The check covers the whole lineage, not only the root: revoking a middle link
+/// kills its own subtree and leaves its ancestors alone.
+#[tokio::test]
+async fn revoking_a_middle_link_kills_its_subtree_only() {
+    let (sk, vk) = key();
+    let file = temp_file("middle");
+    let auth = AuthState::ed25519(vk).with_revocation_file_polling(file.clone(), 0.05);
+
+    let r = root("root-1");
+    let c = child(&r, "agent:planner", &["read"]);
+    let g = child(&c, "agent:worker", &["read"]);
+    let tok = |x: &Claims| sign_token(x, &sk);
+
+    assert!(auth.verify(&tok(&g)).await.is_some(), "before revocation");
+    std::fs::write(&file, format!("{}\n", c.jti.clone().unwrap())).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(auth.verify(&tok(&r)).await.is_some(), "the ancestor is untouched");
+    assert!(auth.verify(&tok(&c)).await.is_none(), "the revoked link itself");
+    assert!(auth.verify(&tok(&g)).await.is_none(), "its descendant, via its own lineage");
+    let _ = std::fs::remove_file(&file);
+}
+
 #[tokio::test]
 async fn a_token_with_a_proof_of_possession_claim_is_never_a_bearer_token() {
     let (sk, vk) = key();

@@ -210,6 +210,9 @@ mod tests {
         let tok = sign_token(&claims, &sk);
         assert!(verify_token(&format!("{}x", tok), &vk, 1500.0, 0.0).is_err());
         assert!(verify_token(&tok, &vk, 2500.0, 0.0).is_err());
+        // The boundary is exact: refused at the instant it expires, not before.
+        assert!(verify_token(&tok, &vk, 2000.0, 0.0).is_err(), "refused at exp itself");
+        assert!(verify_token(&tok, &vk, 1999.5, 0.0).is_ok(), "still good just before exp");
     }
 
     fn signed(sk: &SigningKey, payload: serde_json::Value) -> String {

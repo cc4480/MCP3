@@ -859,11 +859,8 @@ async fn main() {
             let lock = pins::load(&path, &vk).unwrap_or_else(|e| config_exit(&e));
             println!("manifest pinning on: {} tool(s) pinned in {} (signature verified)", lock.tools.len(), path);
             // A lock pins one server (HARDENED_PROFILE section 4): refuse one made for another.
-            if lock.fingerprint != mcpn_runtime::pinning::endpoint_fingerprint(&upstream) {
-                config_exit(&format!(
-                    "lockfile {} was made for a different server than upstream {}: lock this server with `mcpn lock`",
-                    path, upstream
-                ));
+            if let Err(e) = pins::check_lock_fits(&lock, &path, &upstream) {
+                config_exit(&e);
             }
             Some(pins::Pins::new(lock, manifest_max_age_secs as f64))
         }
@@ -2422,6 +2419,35 @@ mod tests {
         );
         let metrics_text = st.ledger.render_metrics();
         assert!(metrics_text.contains("mcpn_receipts_healthy 0"), "{}", metrics_text);
+    }
+
+    /// Regression: readiness did not probe the budget journal, so a journal that
+    /// could no longer be written was reported ready until a budgeted call tried it.
+    #[tokio::test]
+    async fn readiness_probes_the_budget_journal() {
+        use mcpn_runtime::budget::OnExhaust;
+        let file = budget_file("ready-budget");
+        let dir = file.parent().unwrap().to_path_buf();
+        let (st, _) = budgeted("127.0.0.1:9".parse().unwrap(), "0.01", None, OnExhaust::Block, file);
+        assert_eq!(readyz(State(st.clone())).await.into_response().status(), StatusCode::OK);
+
+        assert!(!dir.join(".mcpn-write-probe").exists(), "the probe leaves nothing behind");
+        // The probe writes `.mcpn-write-probe` next to the journal; a directory of
+        // that name makes the write fail on every platform.
+        let blocker = dir.join(".mcpn-write-probe");
+        std::fs::create_dir(&blocker).unwrap();
+        assert_eq!(
+            readyz(State(st.clone())).await.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a journal that cannot be written is not ready"
+        );
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(
+            readyz(State(st.clone())).await.into_response().status(),
+            StatusCode::OK,
+            "ready again once the journal can be written, with no budgeted call needed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A call made under a delegated token is receipted with the actor chain

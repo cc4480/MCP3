@@ -116,6 +116,18 @@ pub fn load(path: &str, trusted: &VerifyingKey) -> Result<Lockfile, String> {
     pinning::parse_lock(&text, trusted).map_err(|e| format!("lockfile {} does not verify: {}", path, e))
 }
 
+/// A lock pins one server (HARDENED_PROFILE section 4), by the origin of its
+/// upstream. A lock made for another server does not pass startup.
+pub fn check_lock_fits(lock: &Lockfile, path: &str, upstream: &str) -> Result<(), String> {
+    if lock.fingerprint == pinning::endpoint_fingerprint(upstream) {
+        return Ok(());
+    }
+    Err(format!(
+        "lockfile {} was made for a different server than upstream {}: lock this server with `mcpn lock`",
+        path, upstream
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +285,20 @@ mod tests {
         assert_eq!(origin_of("http://user:pw@h:1/mcp"), "http://h:1");
         assert_eq!(endpoint_fingerprint("http://127.0.0.1:18591/mcp"), endpoint_fingerprint("http://127.0.0.1:18591"));
         assert_ne!(endpoint_fingerprint("http://127.0.0.1:18591"), endpoint_fingerprint("http://127.0.0.1:18592"));
+    }
+
+    /// Regression: the startup check against the upstream was inline in `main` and
+    /// untested, so a lock made for another server could go unnoticed.
+    #[test]
+    fn a_lock_made_for_another_server_does_not_fit_this_upstream() {
+        let m = [tool("echo", "says hi")];
+        let (sk, _) = mcpn_auth::generate_keypair();
+        let live = live_tools(&m).unwrap();
+        let fp = pinning::endpoint_fingerprint("http://127.0.0.1:18591");
+        let v = create_lock("svr", &fp, &live, &info(), true, &sk).unwrap();
+        let lock = pinning::parse_lock(&render_lock(&v), &sk.verifying_key()).unwrap();
+        assert!(check_lock_fits(&lock, "mcp3.lock", "http://127.0.0.1:18591/mcp").is_ok());
+        let e = check_lock_fits(&lock, "mcp3.lock", "http://127.0.0.1:18592/mcp").unwrap_err();
+        assert!(e.contains("different server"), "{}", e);
     }
 }

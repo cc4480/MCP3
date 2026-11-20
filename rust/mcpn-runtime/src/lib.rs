@@ -34,13 +34,17 @@ use mcpn_auth::Claims;
 /// Whether a file can be created and written in the directory that holds `path`
 /// right now. Readiness uses it: a write is the only honest test of storage (a
 /// successful open proves little on a full or failing disk). The probe file is
-/// overwritten each time, so it never grows.
+/// removed again straight away: readiness runs this on every check, and it must
+/// not leave a file behind in the directory it is testing.
 pub fn storage_writable(path: &std::path::Path) -> bool {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::write(dir.join(".mcpn-write-probe"), b"ok").is_ok()
+    let probe = dir.join(".mcpn-write-probe");
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 /// Run the full auth pipeline: verify token -> enforce scope -> rate limit.

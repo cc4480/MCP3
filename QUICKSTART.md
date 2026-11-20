@@ -6,11 +6,14 @@ First run: keygen -> mint -> serve -> call. Takes about two minutes.
 
 ```bash
 cargo install --path rust/mcpn-cli
+cargo install --path rust/mcpn-core
+cargo install --path rust/mcpn-proxy
 ```
 
-This puts the `mcpn` binary on your PATH. `mcpn serve` / `mcpn proxy`
-find their servers next to the CLI automatically; override with
-`MCPN_CORE_BIN` / `MCPN_PROXY_BIN`.
+This puts `mcpn`, `mcpn-core` and `mcpn-proxy` in the same directory, which
+must be on your PATH. `mcpn serve` and `mcpn proxy` run the server binary found
+next to the CLI, so the CLI alone is not enough. To use server binaries from
+somewhere else, set `MCPN_CORE_BIN` / `MCPN_PROXY_BIN`.
 
 ## 1. Generate an issuer keypair
 

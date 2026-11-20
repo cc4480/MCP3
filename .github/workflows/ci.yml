@@ -58,13 +58,23 @@ jobs:
 
   ts-verifier:
     # Independent TypeScript verifier (verifiers/ts): node:crypto only, nothing to install.
-    # Its interop tests skip here because MCPN_BIN_DIR is not set in this job.
+    # Its interop tests run against the Rust binaries built in this job (MCPN_BIN_DIR),
+    # so they are exercised rather than skipped.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: node --test
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Build the Rust binaries
+        working-directory: rust
+        run: cargo build --workspace --locked
+      - name: node --test (including interop with the Rust binaries)
         working-directory: verifiers/ts
+        env:
+          MCPN_BIN_DIR: ${{ github.workspace }}/rust/target/debug
         run: node --test
