@@ -171,12 +171,6 @@ struct AppState {
     scope: String,
 }
 
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1).cloned())
-}
-
 /// Unauthenticated readiness probe.
 ///
 /// Deliberately public and separate from `/healthz`: liveness says the process
@@ -268,11 +262,14 @@ async fn require_auth(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let transport = arg(&args, "--transport").unwrap_or_else(|| "stdio".to_string());
-    if transport == "http" {
-        run_http(&args).await
-    } else {
-        run_stdio().await
+    // An unrecognised transport is an error, never a silent fall back to stdio.
+    let transport = value(&args, "--transport")
+        .unwrap_or_else(|e| config_exit(&e))
+        .unwrap_or_else(|| "stdio".to_string());
+    match transport.as_str() {
+        "http" => run_http(&args).await,
+        "stdio" => run_stdio().await,
+        other => config_exit(&format!("--transport must be `stdio` or `http`, got {:?}", other)),
     }
 }
 
@@ -281,6 +278,30 @@ async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
     service.waiting().await?;
     Ok(())
 }
+
+/// Report an invalid configuration and exit 2 (the same code `mcpn-proxy` and
+/// `mcpn config-check` use). Misconfiguration must stop the server: starting
+/// anyway on defaults can mean plaintext HTTP or a different auth setup than
+/// the operator asked for.
+fn config_exit(msg: &str) -> ! {
+    eprintln!("mcpn-core: {}", msg);
+    std::process::exit(2);
+}
+
+/// Keys `mcpn-core` reads from its config file.
+const KNOWN_KEYS: &[&str] = &[
+    "listen",
+    "scope",
+    "rate",
+    "burst",
+    "audit_log",
+    "pubkey",
+    "jwks_url",
+    "jwt_issuer",
+    "jwt_audience",
+    "tls_cert",
+    "tls_key",
+];
 
 #[derive(Debug, Default, serde::Deserialize)]
 struct FileConfig {
@@ -297,29 +318,182 @@ struct FileConfig {
     tls_key: Option<String>,
 }
 
-async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let file: FileConfig = arg(args, "--config")
-        .and_then(|p| std::fs::read_to_string(&p).ok())
-        .and_then(|t| toml::from_str(&t).ok())
-        .unwrap_or_default();
-    let listen = arg(args, "--listen").or(file.listen).unwrap_or_else(|| "127.0.0.1:8080".to_string());
-    let scope = arg(args, "--scope").or(file.scope).unwrap_or_else(|| "mcp:tools:invoke".to_string());
-    let rate = arg(args, "--rate").and_then(|v| v.parse().ok()).or(file.rate).unwrap_or(100.0);
-    let burst = arg(args, "--burst").and_then(|v| v.parse().ok()).or(file.burst).unwrap_or(100.0);
-    let audit_log = arg(args, "--audit-log").or(file.audit_log).map(std::path::PathBuf::from);
+#[derive(Debug)]
+enum AuthSource {
+    Pubkey(String),
+    Jwks {
+        url: String,
+        issuer: Option<String>,
+        audience: Option<String>,
+    },
+}
 
-    let auth = if let Some(url) = arg(args, "--jwks-url").or(file.jwks_url) {
-        AuthState::jwks(url, arg(args, "--jwt-issuer").or(file.jwt_issuer), arg(args, "--jwt-audience").or(file.jwt_audience))
-    } else {
-        let pubkey = match arg(args, "--pubkey").or(file.pubkey) {
-            Some(p) => p,
-            None => {
-                eprintln!("usage: mcpn-core --transport http --listen 127.0.0.1:8080 (--pubkey issuer_pub.pem | --jwks-url URL)");
-                std::process::exit(2);
+/// Fully resolved HTTP-mode settings (CLI flags override the config file).
+#[derive(Debug)]
+struct HttpSettings {
+    listen: String,
+    scope: String,
+    rate: f64,
+    burst: f64,
+    audit_log: Option<std::path::PathBuf>,
+    auth: AuthSource,
+    /// `(cert, key)`; `None` means plaintext HTTP was asked for explicitly.
+    tls: Option<(String, String)>,
+}
+
+/// Value of `--name VALUE`. A flag with no value is an error rather than being
+/// silently treated as absent.
+fn value(args: &[String], name: &str) -> Result<Option<String>, String> {
+    match args.iter().position(|a| a == name) {
+        None => Ok(None),
+        Some(i) => match args.get(i + 1) {
+            Some(v) => Ok(Some(v.clone())),
+            None => Err(format!("{} requires a value", name)),
+        },
+    }
+}
+
+/// Value of a numeric flag. An unparsable number is an error, not "use the
+/// default".
+fn number(args: &[String], name: &str) -> Result<Option<f64>, String> {
+    match value(args, name)? {
+        None => Ok(None),
+        Some(v) => match v.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Some(n)),
+            _ => Err(format!("{} expects a finite number, got {:?}", name, v)),
+        },
+    }
+}
+
+/// Warnings for config keys this server ignores. Returned (not printed) so the
+/// caller decides how to surface them.
+fn config_warnings(text: &str) -> Vec<String> {
+    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    table
+        .keys()
+        .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
+        .map(|k| {
+            if k == "tool_scopes" {
+                "tool_scopes is ignored: mcpn-core enforces only `scope` for every tool; \
+                 per-tool scopes require mcpn-proxy"
+                    .to_string()
+            } else {
+                format!("unknown field {:?} is ignored", k)
             }
-        };
-        let pem = std::fs::read_to_string(&pubkey)?;
-        AuthState::from_pem(&pem)?
+        })
+        .collect()
+}
+
+/// Load the optional `--config` file. If the operator asked for a config and it
+/// cannot be read or parsed, that is an error: falling back to defaults here
+/// used to drop TLS and auth settings silently and serve plaintext HTTP.
+fn load_file_config(args: &[String]) -> Result<FileConfig, String> {
+    let Some(path) = value(args, "--config")? else {
+        return Ok(FileConfig::default());
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read config {}: {}", path, e))?;
+    let file: FileConfig =
+        toml::from_str(&text).map_err(|e| format!("invalid config {}: {}", path, e))?;
+    for w in config_warnings(&text) {
+        eprintln!("mcpn-core: warning: {}", w);
+    }
+    Ok(file)
+}
+
+/// Merge CLI flags over the config file and validate the result. Every
+/// ambiguous or half-specified setting is an error.
+fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, String> {
+    let listen = value(args, "--listen")?
+        .or(file.listen)
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+    let scope = value(args, "--scope")?
+        .or(file.scope)
+        .unwrap_or_else(|| "mcp:tools:invoke".to_string());
+    if scope.is_empty() {
+        return Err("scope must not be empty".to_string());
+    }
+    let rate = number(args, "--rate")?.or(file.rate).unwrap_or(100.0);
+    let burst = number(args, "--burst")?.or(file.burst).unwrap_or(100.0);
+    if !rate.is_finite() || !burst.is_finite() {
+        return Err(format!(
+            "rate and burst must be finite numbers (rate={}, burst={})",
+            rate, burst
+        ));
+    }
+    let audit_log = value(args, "--audit-log")?
+        .or(file.audit_log)
+        .map(std::path::PathBuf::from);
+
+    let jwks_url = value(args, "--jwks-url")?.or(file.jwks_url);
+    let pubkey = value(args, "--pubkey")?.or(file.pubkey);
+    let auth = match (jwks_url, pubkey) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "both a pubkey and a jwks_url are configured; set exactly one".to_string()
+            )
+        }
+        (Some(url), None) => AuthSource::Jwks {
+            url,
+            issuer: value(args, "--jwt-issuer")?.or(file.jwt_issuer),
+            audience: value(args, "--jwt-audience")?.or(file.jwt_audience),
+        },
+        (None, Some(path)) => AuthSource::Pubkey(path),
+        (None, None) => {
+            return Err("usage: mcpn-core --transport http --listen 127.0.0.1:8080 \
+                        (--pubkey issuer_pub.pem | --jwks-url URL)"
+                .to_string())
+        }
+    };
+
+    let tls = match (
+        value(args, "--tls-cert")?.or(file.tls_cert),
+        value(args, "--tls-key")?.or(file.tls_key),
+    ) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("tls_cert is set but tls_key is missing; refusing to fall back to \
+                        plaintext HTTP"
+                .to_string())
+        }
+        (None, Some(_)) => {
+            return Err("tls_key is set but tls_cert is missing; refusing to fall back to \
+                        plaintext HTTP"
+                .to_string())
+        }
+    };
+
+    Ok(HttpSettings {
+        listen,
+        scope,
+        rate,
+        burst,
+        audit_log,
+        auth,
+        tls,
+    })
+}
+
+async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = load_file_config(args)
+        .and_then(|file| resolve_settings(args, file))
+        .unwrap_or_else(|e| config_exit(&e));
+
+    let auth = match &settings.auth {
+        AuthSource::Jwks {
+            url,
+            issuer,
+            audience,
+        } => AuthState::jwks(url.clone(), issuer.clone(), audience.clone()),
+        AuthSource::Pubkey(path) => {
+            let pem = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| config_exit(&format!("cannot read pubkey {}: {}", path, e)));
+            AuthState::from_pem(&pem)
+                .unwrap_or_else(|e| config_exit(&format!("bad pubkey {}: {}", path, e)))
+        }
     };
 
     let service: StreamableHttpService<McpN, LocalSessionManager> = StreamableHttpService::new(
@@ -330,8 +504,13 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(AppState {
         auth,
-        ops: Ops::new(rate, burst, audit_log, "mcpn-core"),
-        scope,
+        ops: Ops::new(
+            settings.rate,
+            settings.burst,
+            settings.audit_log.clone(),
+            "mcpn-core",
+        ),
+        scope: settings.scope.clone(),
     });
 
     let protected = Router::new()
@@ -347,11 +526,16 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         // covers the public probes and the nested /mcp service alike.
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
 
-    let tls_cert = arg(args, "--tls-cert").or(file.tls_cert);
-    let tls_key = arg(args, "--tls-key").or(file.tls_key);
-    if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-        let addr: SocketAddr = listen.parse()?;
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await?;
+    let listen = settings.listen;
+    if let Some((cert, key)) = &settings.tls {
+        let addr: SocketAddr = listen.parse().unwrap_or_else(|e| {
+            config_exit(&format!("listen {:?} is not a host:port address: {}", listen, e))
+        });
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+            .await
+            .unwrap_or_else(|e| {
+                config_exit(&format!("cannot load TLS cert/key ({}, {}): {}", cert, key, e))
+            });
         println!("mcpn-core (https) listening on {} -> /mcp", listen);
         axum_server::bind_rustls(addr, config)
             .serve(app.into_make_service())
@@ -366,4 +550,154 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn temp_file(tag: &str, contents: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "mcpn-core-{}-{}-{}.toml",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&path, contents).expect("write temp config");
+        path
+    }
+
+    fn load(list: &[&str]) -> Result<HttpSettings, String> {
+        let a = args(list);
+        load_file_config(&a).and_then(|f| resolve_settings(&a, f))
+    }
+
+    /// Regression: any problem reading or parsing `--config` used to be
+    /// swallowed (`.ok()` ... `unwrap_or_default()`), so the server started on
+    /// defaults: no TLS, port 8080, default scope.
+    #[test]
+    fn unreadable_or_invalid_config_is_an_error() {
+        let missing = load(&["--config", "definitely/not/here.toml"]).unwrap_err();
+        assert!(missing.contains("cannot read config"), "{}", missing);
+
+        let broken = temp_file("broken", "listen = \"127.0.0.1:9000\"\ntls_cert = [oops\n");
+        let err = load(&["--config", broken.to_str().unwrap()]).unwrap_err();
+        assert!(err.contains("invalid config"), "{}", err);
+        let _ = std::fs::remove_file(&broken);
+
+        // A wrong type is an error too, not "ignore the field".
+        let typed = temp_file("typed", "pubkey = \"k.pem\"\nrate = \"fast\"\n");
+        let err = load(&["--config", typed.to_str().unwrap()]).unwrap_err();
+        assert!(err.contains("invalid config"), "{}", err);
+        let _ = std::fs::remove_file(&typed);
+
+        // `--config` with nothing after it is not "no config".
+        let err = load(&["--pubkey", "k.pem", "--config"]).unwrap_err();
+        assert!(err.contains("--config requires a value"), "{}", err);
+    }
+
+    #[test]
+    fn half_specified_tls_never_falls_back_to_plaintext() {
+        let err = load(&["--pubkey", "k.pem", "--tls-cert", "c.pem"]).unwrap_err();
+        assert!(err.contains("tls_key is missing"), "{}", err);
+        let err = load(&["--pubkey", "k.pem", "--tls-key", "k.pem"]).unwrap_err();
+        assert!(err.contains("tls_cert is missing"), "{}", err);
+        // The pair may be split between the file and the command line.
+        let f = temp_file("tls", "pubkey = \"k.pem\"\ntls_cert = \"c.pem\"\n");
+        let err = load(&["--config", f.to_str().unwrap()]).unwrap_err();
+        assert!(err.contains("tls_key is missing"), "{}", err);
+        let ok = load(&["--config", f.to_str().unwrap(), "--tls-key", "key.pem"]).unwrap();
+        assert_eq!(ok.tls, Some(("c.pem".to_string(), "key.pem".to_string())));
+        let _ = std::fs::remove_file(&f);
+        // Neither set means plaintext was asked for.
+        assert_eq!(load(&["--pubkey", "k.pem"]).unwrap().tls, None);
+    }
+
+    #[test]
+    fn auth_must_be_exactly_one_source() {
+        let err = load(&[]).unwrap_err();
+        assert!(err.starts_with("usage:"), "{}", err);
+        let err = load(&["--pubkey", "k.pem", "--jwks-url", "https://idp/jwks"]).unwrap_err();
+        assert!(err.contains("exactly one"), "{}", err);
+        assert!(matches!(
+            load(&["--pubkey", "k.pem"]).unwrap().auth,
+            AuthSource::Pubkey(p) if p == "k.pem"
+        ));
+        match load(&["--jwks-url", "https://idp/jwks", "--jwt-issuer", "https://idp"])
+            .unwrap()
+            .auth
+        {
+            AuthSource::Jwks { url, issuer, audience } => {
+                assert_eq!(url, "https://idp/jwks");
+                assert_eq!(issuer.as_deref(), Some("https://idp"));
+                assert_eq!(audience, None);
+            }
+            other => panic!("expected JWKS auth, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn bad_flag_values_are_errors_not_defaults() {
+        for bad in [
+            &["--pubkey", "k.pem", "--rate", "abc"][..],
+            &["--pubkey", "k.pem", "--rate", "NaN"],
+            &["--pubkey", "k.pem", "--burst", "inf"],
+            &["--pubkey", "k.pem", "--rate"],
+            &["--pubkey", "k.pem", "--scope", ""],
+            &["--pubkey"],
+        ] {
+            assert!(load(bad).is_err(), "{:?} must be rejected", bad);
+        }
+        // A non-finite rate from the file is caught too.
+        let f = temp_file("nan", "pubkey = \"k.pem\"\nrate = nan\n");
+        assert!(load(&["--config", f.to_str().unwrap()]).is_err());
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn defaults_file_and_cli_precedence() {
+        let d = load(&["--pubkey", "k.pem"]).unwrap();
+        assert_eq!(d.listen, "127.0.0.1:8080");
+        assert_eq!(d.scope, "mcp:tools:invoke");
+        assert_eq!((d.rate, d.burst), (100.0, 100.0));
+        assert!(d.audit_log.is_none());
+
+        let f = temp_file(
+            "full",
+            "listen = \"127.0.0.1:9000\"\nscope = \"mcp:x\"\nrate = 5.0\nburst = 7.0\n\
+             audit_log = \"a.log\"\npubkey = \"k.pem\"\n",
+        );
+        let p = f.to_str().unwrap();
+        let from_file = load(&["--config", p]).unwrap();
+        assert_eq!(from_file.listen, "127.0.0.1:9000");
+        assert_eq!(from_file.scope, "mcp:x");
+        assert_eq!((from_file.rate, from_file.burst), (5.0, 7.0));
+        assert_eq!(from_file.audit_log.as_deref(), Some(std::path::Path::new("a.log")));
+
+        let overridden = load(&["--config", p, "--listen", "127.0.0.1:9001", "--rate", "9"]).unwrap();
+        assert_eq!(overridden.listen, "127.0.0.1:9001");
+        assert_eq!(overridden.rate, 9.0);
+        assert_eq!(overridden.burst, 7.0);
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn ignored_config_keys_are_surfaced() {
+        let w = config_warnings(
+            "pubkey = \"k.pem\"\nupstream = \"http://x\"\ntlscert = \"c\"\n[tool_scopes]\nadmin = \"mcp:admin\"\n",
+        );
+        assert_eq!(w.len(), 3, "{:?}", w);
+        assert!(w.iter().any(|m| m.contains("tool_scopes is ignored")), "{:?}", w);
+        assert!(w.iter().any(|m| m.contains("\"upstream\"")), "{:?}", w);
+        assert!(w.iter().any(|m| m.contains("\"tlscert\"")), "{:?}", w);
+        assert!(config_warnings("pubkey = \"k.pem\"\nlisten = \"127.0.0.1:1\"\n").is_empty());
+    }
 }

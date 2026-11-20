@@ -1,3 +1,7 @@
+# mcpn-core refuses to start (exit 2) if this file is missing or invalid, if
+# only one of tls_cert/tls_key is set, or if a flag value is unusable. It never
+# falls back to defaults (which would mean plaintext HTTP). Unknown keys are
+# ignored with a warning on stderr.
 listen = "127.0.0.1:8080"
 scope = "mcp:tools:invoke"
 rate = 100.0

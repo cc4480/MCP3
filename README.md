@@ -34,7 +34,7 @@ Speed + simplicity:
 
 ```bash
 python test_v3_improvements.py          # 4/4 passed (policy/metrics/JWK-dispatch mirrors)
-cargo test --workspace --offline       # 42 passed, 0 failed (auth 8, cli 2, proxy 16, runtime 16)
+cargo test --workspace --offline       # 48 passed, 0 failed (auth 8, cli 2, core 6, proxy 16, runtime 16)
 cargo test -p mcpn-auth --features jwt # 6/6 incl. ES256 accept + expired/tampered/oct/crv-mismatch reject
 python live_drive.py                   # 18/18 against real binaries (see below)
 cargo check --workspace                # zero warnings
