@@ -3,10 +3,10 @@
 //! Audit path: [`Ops::audit`] never blocks a worker. It stamps the record and
 //! hands it to a bounded queue drained by a dedicated background writer
 //! thread, which appends hash-chained JSONL (`prev` links each record to the
-//! previous line's SHA-256) and rotates the file by size. If the queue is
-//! full the record is counted in a drop counter; deny/upstream_error records
-//! are additionally retried with a bounded blocking send and counted
-//! separately, so they are never *silently* dropped.
+//! previous record's SHA-256; see [`crate::audit::verify_chain`]) and rotates
+//! the file by size without ever deleting one. The queue keeps headroom for
+//! deny/upstream_error records; anything that cannot be queued or written is
+//! counted and exported, never silent. See the `audit` module for details.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::audit::{is_critical_event, AuditMsg, AuditSink};
 use crate::timefmt::rfc3339_utc;
 pub use crate::audit::{AUDIT_MAX_BYTES, AUDIT_QUEUE_CAP};
-pub use crate::ratelimit::{AllowOutcome, RateLimiter, RATE_LIMITER_MAX_ENTRIES};
+pub use crate::ratelimit::{RateLimiter, RATE_LIMITER_MAX_ENTRIES};
 
 pub const EVENT_ALLOW: &str = "allow";
 pub const EVENT_DENY_UNAUTHORIZED: &str = "deny_unauthorized";
@@ -25,9 +25,16 @@ pub const EVENT_DENY_HEADERS: &str = "deny_headers";
 /// Body is not strict single-document JSON (or a `tools/call` without a string
 /// tool name). Rejected rather than mapped to the default scope.
 pub const EVENT_DENY_MALFORMED: &str = "deny_malformed";
+/// `Origin` header present but not in `allowed_origins` (MCP spec: servers
+/// MUST validate it, to stop DNS-rebinding and cross-site requests).
+pub const EVENT_DENY_ORIGIN: &str = "deny_origin";
+/// Request path not in `allowed_paths`.
+pub const EVENT_DENY_PATH: &str = "deny_path";
+/// HTTP method other than GET, POST or DELETE.
+pub const EVENT_DENY_METHOD: &str = "deny_method";
+/// `Mcp-Session-Id` that belongs to a different caller.
+pub const EVENT_DENY_SESSION: &str = "deny_session";
 pub const EVENT_UPSTREAM_ERROR: &str = "upstream_error";
-/// Emitted when the rate limiter was contended and failed open.
-pub const EVENT_LIMITER_CONTENTION: &str = "limiter_contention";
 
 pub fn now_secs() -> f64 {
     SystemTime::now()
@@ -44,19 +51,36 @@ pub struct Ops {
 }
 
 impl Ops {
+    /// Like [`Ops::try_new`] but panics if the audit log cannot be opened.
+    /// Servers should use `try_new` and refuse to start with a clear message.
     pub fn new(
         rate: f64,
         burst: f64,
         audit_log: Option<PathBuf>,
         server: impl Into<String>,
     ) -> Self {
-        let sink = audit_log.clone().map(AuditSink::spawn);
-        Ops {
+        Self::try_new(rate, burst, audit_log, server).unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// Build the shared ops state. An audit log that cannot be opened is an
+    /// error here, at startup, rather than a writer thread that dies later and
+    /// leaves the server running with no audit trail.
+    pub fn try_new(
+        rate: f64,
+        burst: f64,
+        audit_log: Option<PathBuf>,
+        server: impl Into<String>,
+    ) -> Result<Self, String> {
+        let sink = match audit_log.clone() {
+            Some(path) => Some(AuditSink::spawn(path)?),
+            None => None,
+        };
+        Ok(Ops {
             limiter: RateLimiter::new(rate, burst),
             audit_log,
             server: server.into(),
             sink,
-        }
+        })
     }
 
     /// Non-blocking: stamp the record and hand it to the background writer.
@@ -121,16 +145,53 @@ impl Ops {
     pub fn audit_dropped(&self) -> u64 {
         self.sink
             .as_ref()
-            .map(|s| s.dropped.load(Ordering::Relaxed))
+            .map(|s| s.shared.dropped.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
-    /// Critical (deny/upstream_error) records lost despite bounded retry.
+    /// Critical (deny/upstream_error) records dropped because the queue was
+    /// completely full. Never silent: this is exported on `/metrics`.
     pub fn audit_critical_dropped(&self) -> u64 {
         self.sink
             .as_ref()
-            .map(|s| s.critical_dropped.load(Ordering::Relaxed))
+            .map(|s| s.shared.critical_dropped.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    /// Audit records that could not be written to disk.
+    pub fn audit_write_errors(&self) -> u64 {
+        self.sink
+            .as_ref()
+            .map(|s| s.shared.write_errors.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// False while the audit log is failing to accept writes (disk full,
+    /// permissions, rotation failure). Always true when no log is configured.
+    /// Readiness probes should report this.
+    pub fn audit_healthy(&self) -> bool {
+        self.sink
+            .as_ref()
+            .map(|s| !s.shared.unhealthy.load(Ordering::Relaxed))
+            .unwrap_or(true)
+    }
+
+    /// Prometheus text lines for the audit pipeline (empty when no log is
+    /// configured).
+    pub fn render_audit_metrics(&self) -> String {
+        if self.sink.is_none() {
+            return String::new();
+        }
+        format!(
+            "mcpn_audit_dropped_total {}\n\
+             mcpn_audit_critical_dropped_total {}\n\
+             mcpn_audit_write_errors_total {}\n\
+             mcpn_audit_healthy {}\n",
+            self.audit_dropped(),
+            self.audit_critical_dropped(),
+            self.audit_write_errors(),
+            if self.audit_healthy() { 1 } else { 0 },
+        )
     }
 
     /// Block (bounded) until queued audit records are durable.

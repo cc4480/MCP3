@@ -14,13 +14,14 @@ pub use auth::{AuthState, JwksBackend, JwksOptions, Verifier, UNKNOWN_CID};
 pub use challenge::{check_metadata_url, www_authenticate};
 pub use mcpn_auth::{SigningKey, VerifyingKey};
 pub use metrics::Metrics;
-pub use audit::{AUDIT_MAX_BYTES, AUDIT_QUEUE_CAP};
+pub use audit::{verify_chain, ChainSummary, AUDIT_MAX_BYTES, AUDIT_QUEUE_CAP};
 pub use timefmt::rfc3339_utc;
 pub use ops::{
-    now_secs, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED, EVENT_DENY_RATE,
-    EVENT_DENY_SCOPE, EVENT_DENY_UNAUTHORIZED, EVENT_LIMITER_CONTENTION, EVENT_UPSTREAM_ERROR,
+    now_secs, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED, EVENT_DENY_METHOD,
+    EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_RATE, EVENT_DENY_SCOPE, EVENT_DENY_SESSION,
+    EVENT_DENY_UNAUTHORIZED, EVENT_UPSTREAM_ERROR,
 };
-pub use ratelimit::{AllowOutcome, RateLimiter, RATE_LIMITER_MAX_ENTRIES};
+pub use ratelimit::{RateLimiter, RATE_LIMITER_MAX_ENTRIES};
 pub use scopes::{classify_body, tool_of, BodyKind, ToolPolicy};
 
 use mcpn_auth::Claims;
@@ -108,19 +109,7 @@ async fn authorize_inner(
     // different tools draws from two different buckets.
     let bucket = format!("{}\x1f{}", claims.cid, scope);
     let now = now_secs();
-    let outcome = ops.limiter.allow_detailed(&bucket, now);
-    if outcome.contended {
-        ops.audit_with_tool(
-            EVENT_LIMITER_CONTENTION,
-            Some(&claims.cid),
-            method,
-            path,
-            200,
-            latency_ms,
-            tool,
-        );
-    }
-    if !outcome.allowed {
+    if !ops.limiter.allow(&bucket, now) {
         ops.audit_with_tool(
             EVENT_DENY_RATE,
             Some(&claims.cid),

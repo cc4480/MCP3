@@ -527,12 +527,13 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(AppState {
         auth,
-        ops: Ops::new(
+        ops: Ops::try_new(
             settings.rate,
             settings.burst,
             settings.audit_log.clone(),
             "mcpn-core",
-        ),
+        )
+        .unwrap_or_else(|e| config_exit(&e)),
         scope: settings.scope.clone(),
         resource_metadata_url: settings.resource_metadata_url.clone(),
     });

@@ -2,8 +2,9 @@
 //! to an upstream MCP server. Hardened: rustls TLS, body/header limits, rate
 //! limiting, health probes, SSRF egress guard, and a structured JSON audit log.
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,15 +15,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::Router;
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use mcpn_runtime::{
     authorize_with_retry_after, authorize_with_retry_after_tool, classify_body, AuthState, BodyKind,
     Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED,
+    EVENT_DENY_METHOD, EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_SESSION,
     EVENT_UPSTREAM_ERROR,
 };
 
 mod receipts;
+mod sessions;
 
 use receipts::ReceiptLedger;
 
@@ -49,6 +54,19 @@ struct Config {
     /// `WWW-Authenticate` challenge on 401/403. The document itself is hosted
     /// elsewhere; the proxy does not serve it.
     resource_metadata_url: Option<String>,
+    // --- Request shape ---
+    /// Origins allowed to call the proxy. The MCP spec requires servers to
+    /// validate `Origin` (it stops DNS-rebinding and cross-site requests): a
+    /// request that carries an `Origin` header not listed here is refused
+    /// with 403. Requests with no `Origin` (non-browser clients) are
+    /// unaffected. Default: empty, i.e. no browser origin is accepted.
+    #[serde(default)]
+    allowed_origins: Vec<String>,
+    /// Exact request paths to forward (query string ignored), e.g.
+    /// `["/mcp"]`. Anything else gets 404. Default: empty, which forwards
+    /// every path (a warning is printed).
+    #[serde(default)]
+    allowed_paths: Vec<String>,
     // --- SSRF egress guard ---
     /// Hostnames/IPs explicitly allowed as upstream (bypasses the
     /// private-address block). Default: empty.
@@ -79,6 +97,13 @@ struct Config {
     tcp_keepalive_secs: Option<u64>,
     request_timeout_secs: Option<u64>,
     connect_timeout_secs: Option<u64>,
+    // --- Streaming (text/event-stream responses are passed through, not buffered) ---
+    /// Longest silence tolerated between chunks of an upstream response. Default 300.
+    stream_idle_timeout_secs: Option<u64>,
+    /// Longest an SSE response may stay open. Default 3600.
+    stream_max_secs: Option<u64>,
+    /// Cap on the bytes of one SSE response. Default 64 MiB.
+    max_stream_bytes: Option<usize>,
 }
 
 struct AppState {
@@ -97,6 +122,16 @@ struct AppState {
     max_upstream_bytes: usize,
     ledger: ReceiptLedger,
     resource_metadata_url: Option<String>,
+    /// Bound on time to response headers and on a buffered (non-SSE) body.
+    request_timeout: Duration,
+    /// Longest an SSE response may stay open.
+    stream_max: Duration,
+    /// Cap on the bytes of one SSE response.
+    max_stream_bytes: usize,
+    allowed_origins: Vec<String>,
+    allowed_paths: Vec<String>,
+    /// Which caller owns which `Mcp-Session-Id`.
+    sessions: sessions::SessionTable,
 }
 
 /// Default port for an allowed scheme.
@@ -148,21 +183,91 @@ fn parse_upstream(url: &str) -> Option<(String, String, u16)> {
     }
 }
 
-/// True for addresses an upstream must never resolve to unless the
-/// operator explicitly allows them: loopback, RFC1918 private use,
-/// link-local (including the 169.254.169.254 cloud-metadata address),
-/// and the unspecified address.
+fn v4_is_blocked(v4: &Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local() // includes 169.254.169.254, the cloud-metadata address
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0 // 0.0.0.0/8 ("this network")
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 carrier-grade NAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+}
+
+/// True for addresses an upstream must never resolve to unless the operator
+/// explicitly allows them: loopback, private use, link-local, carrier-grade
+/// NAT, multicast, broadcast and the unspecified address, in IPv4 and IPv6.
+/// IPv6 forms that embed an IPv4 address (`::ffff:a.b.c.d`, NAT64
+/// `64:ff9b::/96`) are judged by the IPv4 address inside them, so
+/// `::ffff:127.0.0.1` is not a way around the loopback block.
 fn ip_is_blocked(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
+        IpAddr::V4(v4) => v4_is_blocked(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4_is_blocked(&v4);
+            }
+            let s = v6.segments();
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0) {
+                let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                if v4_is_blocked(&embedded) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         }
+    }
+}
+
+/// Connect-time egress guard. reqwest asks this resolver for every hostname it
+/// connects to, so the addresses that are checked are exactly the addresses
+/// that get used: no gap for DNS to change between a check and the connection
+/// (rebinding), and the lookup is asynchronous instead of blocking a worker on
+/// every request. IP-literal upstreams never reach the resolver; they are
+/// checked by [`upstream_check`].
+#[derive(Clone, Default)]
+struct EgressGuard {
+    allow_private: bool,
+    allowed_hosts: Vec<String>,
+}
+
+impl EgressGuard {
+    fn permits_host(&self, host: &str) -> bool {
+        self.allow_private || self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// Only the addresses the guard allows; empty means "refuse to connect".
+    fn filter(&self, host: &str, resolved: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        if self.permits_host(host) {
+            resolved
+        } else {
+            resolved.into_iter().filter(|a| !ip_is_blocked(&a.ip())).collect()
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for EgressGuard {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let guard = self.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            // Port is ignored by reqwest; it substitutes the URL's own.
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let kept = guard.filter(&host, resolved);
+            if kept.is_empty() {
+                let e: Box<dyn std::error::Error + Send + Sync> =
+                    format!("upstream host {} resolves only to blocked addresses", host).into();
+                return Err(e);
+            }
+            Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -185,13 +290,27 @@ fn header_is_stripped(name: &str) -> bool {
     }
 }
 
-/// Fail-closed upstream check. Returns None when `url` may be used,
-/// or Some(reason) when it must be refused.
+/// Fail-closed upstream check, including a DNS lookup for hostnames. Used at
+/// startup so a bad upstream is refused before the server takes traffic.
+/// Returns None when `url` may be used, or Some(reason) when it must be refused.
 fn upstream_denied(
     url: &str,
     allow_private: bool,
     allowed_hosts: &[String],
     allowed_ports: &[u16],
+) -> Option<String> {
+    upstream_check(url, allow_private, allowed_hosts, allowed_ports, true)
+}
+
+/// The upstream check without blocking I/O when `resolve_dns` is false: scheme,
+/// port and IP-literal rules only. This is what runs per request; hostnames are
+/// enforced at connect time by [`EgressGuard`].
+fn upstream_check(
+    url: &str,
+    allow_private: bool,
+    allowed_hosts: &[String],
+    allowed_ports: &[u16],
+    resolve_dns: bool,
 ) -> Option<String> {
     let (scheme, host, port) = match parse_upstream(url) {
         Some(parts) => parts,
@@ -216,6 +335,9 @@ fn upstream_denied(
         } else {
             None
         };
+    }
+    if !resolve_dns {
+        return None;
     }
     // DNS name: resolve and check every address. Resolution failure
     // also denies (fail closed) so a dead name cannot slip through.
@@ -242,13 +364,20 @@ fn upstream_denied(
 /// Redirects are never followed. The SSRF guard validates the configured
 /// upstream only; a followed `Location:` would reach hosts it never checked
 /// (cloud metadata, internal services). A 3xx is returned to the caller as-is.
-fn build_client(cfg: &Config) -> reqwest::Client {
+///
+/// Hostnames are resolved by `guard`, which refuses blocked addresses at
+/// connect time. There is deliberately no total request timeout: it would cut
+/// off a long-lived SSE stream. `request_timeout_secs` (time to response headers
+/// and for a buffered body) is enforced per request in `handle`;
+/// `stream_idle_timeout_secs` bounds any silence between chunks here.
+fn build_client(cfg: &Config, guard: EgressGuard) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(guard))
         .pool_max_idle_per_host(cfg.pool_max_idle_per_host.unwrap_or(8))
         .pool_idle_timeout(Duration::from_secs(cfg.pool_idle_timeout_secs.unwrap_or(90)))
         .tcp_keepalive(Duration::from_secs(cfg.tcp_keepalive_secs.unwrap_or(60)))
-        .timeout(Duration::from_secs(cfg.request_timeout_secs.unwrap_or(30)))
+        .read_timeout(Duration::from_secs(cfg.stream_idle_timeout_secs.unwrap_or(300)))
         .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.unwrap_or(10)))
         .build()
         .expect("build reqwest client")
@@ -301,6 +430,8 @@ const KNOWN_KEYS: &[&str] = &[
     "jwt_issuer",
     "jwt_audience",
     "resource_metadata_url",
+    "allowed_origins",
+    "allowed_paths",
     "allowed_upstream_hosts",
     "allow_private_upstream",
     "allowed_upstream_ports",
@@ -313,6 +444,9 @@ const KNOWN_KEYS: &[&str] = &[
     "tcp_keepalive_secs",
     "request_timeout_secs",
     "connect_timeout_secs",
+    "stream_idle_timeout_secs",
+    "stream_max_secs",
+    "max_stream_bytes",
 ];
 
 /// Report an invalid configuration and exit 2. Starting anyway on a weaker
@@ -415,6 +549,15 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    // A proxy that cannot write its audit trail should not be taking traffic.
+    if !st.ops.audit_healthy() {
+        let body = serde_json::json!({
+            "status": "degraded",
+            "reason": "audit log is not accepting writes",
+        })
+        .to_string();
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, "application/json")], body);
+    }
     let body = serde_json::json!({"status": "ready", "upstream": &st.upstream}).to_string();
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body)
 }
@@ -429,7 +572,18 @@ async fn main() {
 
     // Build the shared client first: later lines move Option<String>
     // fields out of `cfg`, so no borrow of `cfg` may come after them.
-    let client = build_client(&cfg);
+    let allow_private_upstream =
+        args.iter().any(|a| a == "--allow-private-upstream") || cfg.allow_private_upstream;
+    let client = build_client(
+        &cfg,
+        EgressGuard {
+            allow_private: allow_private_upstream,
+            allowed_hosts: cfg.allowed_upstream_hosts.clone(),
+        },
+    );
+    let request_timeout = Duration::from_secs(cfg.request_timeout_secs.unwrap_or(30));
+    let stream_max = Duration::from_secs(cfg.stream_max_secs.unwrap_or(3600));
+    let max_stream_bytes = cfg.max_stream_bytes.unwrap_or(64 * 1024 * 1024);
 
     let listen = arg(&args, "--listen")
         .or(cfg.listen)
@@ -473,9 +627,15 @@ async fn main() {
         mcpn_runtime::check_metadata_url(u).unwrap_or_else(|e| config_exit(&e));
     }
     let audit_log = arg(&args, "--audit-log").or(cfg.audit_log).map(PathBuf::from);
-    let allow_private_upstream =
-        args.iter().any(|a| a == "--allow-private-upstream") || cfg.allow_private_upstream;
     let max_upstream_bytes = cfg.max_upstream_bytes.unwrap_or(4 * 1024 * 1024);
+    let allowed_origins = cfg.allowed_origins;
+    let allowed_paths = cfg.allowed_paths;
+    if allowed_paths.is_empty() {
+        eprintln!("mcpn-proxy: warning: allowed_paths is empty, so every path on the upstream is reachable with the default scope; set allowed_paths = [\"/mcp\"] (your MCP endpoint)");
+    }
+    if let Some(bad) = allowed_paths.iter().find(|p| !p.starts_with('/')) {
+        config_exit(&format!("allowed_paths entries must start with '/', got {:?}", bad));
+    }
 
     let upstream = match arg(&args, "--upstream").or(cfg.upstream) {
         Some(u) => u.trim_end_matches('/').to_string(),
@@ -555,7 +715,7 @@ async fn main() {
     };
     let state = Arc::new(AppState {
         auth,
-        ops: Ops::new(rate, burst, audit_log, "mcpn-proxy"),
+        ops: Ops::try_new(rate, burst, audit_log, "mcpn-proxy").unwrap_or_else(|e| config_exit(&e)),
         metrics: Metrics::new(),
         upstream: upstream.clone(),
         scope,
@@ -569,6 +729,12 @@ async fn main() {
         max_upstream_bytes,
         ledger,
         resource_metadata_url,
+        request_timeout,
+        stream_max,
+        max_stream_bytes,
+        allowed_origins,
+        allowed_paths,
+        sessions: sessions::SessionTable::default(),
     });
 
     let app = Router::new()
@@ -651,7 +817,7 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl In
         Ok(_) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-            st.metrics.render(),
+            format!("{}{}", st.metrics.render(), st.ops.render_audit_metrics()),
         )
             .into_response(),
         Err((status, _, retry)) => {
@@ -725,6 +891,27 @@ async fn handle(
     let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let latency = || started.elapsed().as_millis() as u64;
 
+    // Cheap request-shape checks come first, before any body work. MCP's
+    // Streamable HTTP uses GET (event stream), POST (messages) and DELETE
+    // (end a session) on one endpoint.
+    if !matches!(method, Method::GET | Method::POST | Method::DELETE) {
+        return early_denial(&st, EVENT_DENY_METHOD, &method_name, path, StatusCode::METHOD_NOT_ALLOWED, "method not allowed", started);
+    }
+    if !st.allowed_paths.is_empty() && !st.allowed_paths.iter().any(|p| p == uri.path()) {
+        return early_denial(&st, EVENT_DENY_PATH, &method_name, path, StatusCode::NOT_FOUND, "not found", started);
+    }
+    // The MCP spec requires validating `Origin`. Any request that carries one
+    // must come from a listed origin; clients that send none are unaffected.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let listed = origin
+            .to_str()
+            .ok()
+            .map_or(false, |o| st.allowed_origins.iter().any(|a| a.eq_ignore_ascii_case(o)));
+        if !listed {
+            return early_denial(&st, EVENT_DENY_ORIGIN, &method_name, path, StatusCode::FORBIDDEN, "origin not allowed", started);
+        }
+    }
+
     // One strict parse of the body drives scope selection, receipts, and
     // whether the request is forwarded at all. A body the proxy cannot fully
     // understand (not strict JSON, duplicate keys, too deep, not an object, a
@@ -795,14 +982,41 @@ async fn handle(
         }
     };
 
+    // A session belongs to the caller that opened it. Session ids are not
+    // credentials (the spec says so), but an upstream that does not bind them
+    // would let one caller ride another's session; the proxy refuses that.
+    let session_id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(sid) = &session_id {
+        if st.sessions.owner(sid).map_or(false, |owner| owner != claims.cid) {
+            st.ops.audit_with_tool(
+                EVENT_DENY_SESSION,
+                Some(&claims.cid),
+                &method_name,
+                path,
+                403,
+                latency(),
+                if is_tool_call { Some(tool_name.as_str()) } else { None },
+            );
+            st.metrics.record(EVENT_DENY_SESSION);
+            st.ledger.emit("unknown", &tool_name, args_hash.clone(), receipts::empty_hash(), EVENT_DENY_SESSION, None);
+            return (StatusCode::FORBIDDEN, "session belongs to another caller").into_response();
+        }
+    }
+
     let url = format!("{}{}", st.upstream, path);
-    // SSRF egress guard, enforced per request as well as at startup
-    // (DNS may change between startup and request time).
-    if let Some(reason) = upstream_denied(
+    // SSRF egress guard. Scheme, port and IP-literal rules run per request
+    // without blocking I/O; hostnames are checked when the connection is made,
+    // by the client's `EgressGuard` resolver (so the addresses checked are the
+    // addresses used, and no DNS lookup blocks this worker).
+    if let Some(reason) = upstream_check(
         &url,
         st.allow_private_upstream,
         &st.allowed_upstream_hosts,
         &st.allowed_upstream_ports,
+        false,
     ) {
         st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
             Some(&claims.cid),
@@ -823,102 +1037,290 @@ async fn handle(
     }
     request = request.body(body);
 
-    match request.send().await {
-        Ok(resp) => {
-            let status =
-                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            // Fail closed on oversized or off-allowlist upstream bodies.
-            if let Some(len) = resp.content_length() {
-                if len > st.max_upstream_bytes as u64 {
-                    st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
-                        Some(&claims.cid),
-                        &method_name,
-                        path,
-                        502,
-                        latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-                    emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
-                    return (StatusCode::BAD_GATEWAY, "upstream response too large")
-                        .into_response();
-                }
-            }
-            let content_type = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            if !response_content_type_ok(content_type.as_deref(), &st.allowed_response_content_types)
-            {
-                st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
-                    Some(&claims.cid),
-                    &method_name,
-                    path,
-                    502,
-                    latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-                emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
-                return (StatusCode::BAD_GATEWAY, "upstream content type blocked").into_response();
-            }
-            let resp_headers = resp.headers().clone();
-            match resp.bytes().await {
-                Ok(bytes) => {
-                    if bytes.len() > st.max_upstream_bytes {
-                        st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
-                            Some(&claims.cid),
-                            &method_name,
-                            path,
-                            502,
-                            latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-                        emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
-                        return (StatusCode::BAD_GATEWAY, "upstream response too large")
-                            .into_response();
-                    }
-                    st.ops.audit_with_tool(EVENT_ALLOW,
-                        Some(&claims.cid),
-                        &method_name,
-                        path,
-                        status.as_u16(),
-                        latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-                    // The default path: every real tool call earns a signed
-                    // receipt, computed from the exact bytes on the wire.
-                    if is_tool_call {
-                        let result_hash = receipts::result_hash_of(&bytes);
-                        st.ledger.emit(&claims.cid, &tool_name, args_hash.clone(), result_hash, "allow", None);
-                    }
-                    let mut builder = Response::builder().status(status);
-                    for (k, v) in resp_headers.iter() {
-                        if header_is_stripped(k.as_str()) {
-                            continue;
-                        }
-                        builder = builder.header(k.clone(), v.clone());
-                    }
-                    builder.body(Body::from(bytes)).unwrap_or_else(|_| {
-                        (StatusCode::BAD_GATEWAY, "response build error").into_response()
-                    })
-                }
-                Err(e) => {
-                    st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
-                        Some(&claims.cid),
-                        &method_name,
-                        path,
-                        502,
-                        latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-                    emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
-                    eprintln!("upstream error: {}", e);
-                    (StatusCode::BAD_GATEWAY, "upstream error").into_response()
-                }
-            }
-        }
-        Err(e) => {
-            st.ops.audit_with_tool(EVENT_UPSTREAM_ERROR,
-                Some(&claims.cid),
-                &method_name,
-                path,
-                502,
-                latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-            emit_upstream_error(&st, &claims.cid, &tool_name, args_hash);
+    let sent_at = Instant::now();
+    let tool_for_audit = if is_tool_call { Some(tool_name.as_str()) } else { None };
+    // Every upstream-side failure is audited and earns an `upstream_error` receipt.
+    let fail = |status: StatusCode, msg: &'static str| -> Response {
+        st.ops.audit_with_tool(
+            EVENT_UPSTREAM_ERROR,
+            Some(&claims.cid),
+            &method_name,
+            path,
+            status.as_u16(),
+            latency(),
+            tool_for_audit,
+        );
+        emit_upstream_error(&st, &claims.cid, &tool_name, args_hash.clone());
+        (status, msg).into_response()
+    };
+
+    // Time to response headers is bounded by `request_timeout`; the body is
+    // bounded separately below (a buffered body by what is left of the same
+    // budget, an SSE body by `stream_idle_timeout_secs` / `stream_max_secs`).
+    let resp = match tokio::time::timeout(st.request_timeout, request.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
             eprintln!("upstream error: {}", e);
-            (StatusCode::BAD_GATEWAY, "upstream error").into_response()
+            return fail(StatusCode::BAD_GATEWAY, "upstream error");
+        }
+        Err(_) => {
+            eprintln!("upstream did not respond within {:?}", st.request_timeout);
+            return fail(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
+        }
+    };
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    // Fail closed on off-allowlist or oversized upstream responses.
+    if !response_content_type_ok(content_type.as_deref(), &st.allowed_response_content_types) {
+        return fail(StatusCode::BAD_GATEWAY, "upstream content type blocked");
+    }
+    let streaming = is_event_stream(content_type.as_deref());
+    let cap = if streaming { st.max_stream_bytes } else { st.max_upstream_bytes };
+    if resp.content_length().map_or(false, |n| n > cap as u64) {
+        return fail(StatusCode::BAD_GATEWAY, "upstream response too large");
+    }
+    let resp_headers = resp.headers().clone();
+
+    // Learn who owns a session the upstream just opened, and forget one that
+    // was just closed.
+    if let Some(sid) = resp_headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        if !st.sessions.bind(sid, &claims.cid) {
+            return fail(StatusCode::BAD_GATEWAY, "session id already belongs to another caller");
         }
     }
+    if method_name == "DELETE" && status.is_success() {
+        if let Some(sid) = &session_id {
+            st.sessions.remove(sid);
+        }
+    }
+
+    if streaming {
+        // Server-sent events pass through as they arrive: buffering would hold
+        // back every notification until the stream ended, and the old total
+        // timeout cut long-lived streams off. The receipt is written when the
+        // stream ends (see `StreamTail`).
+        st.ops.audit_with_tool(
+            EVENT_ALLOW,
+            Some(&claims.cid),
+            &method_name,
+            path,
+            status.as_u16(),
+            latency(),
+            tool_for_audit,
+        );
+        let tail = StreamTail {
+            st: Arc::clone(&st),
+            cid: claims.cid.clone(),
+            tool: if is_tool_call { Some(tool_name.clone()) } else { None },
+            args_hash: args_hash.clone(),
+            method: method_name.clone(),
+            path: path.to_string(),
+            started,
+            hasher: Some(Sha256::new()),
+            finished: false,
+        };
+        let body = sse_body(resp, tail, st.max_stream_bytes, st.stream_max);
+        return build_response(status, &resp_headers, body);
+    }
+
+    let remaining = st.request_timeout.saturating_sub(sent_at.elapsed());
+    let bytes = match tokio::time::timeout(remaining, read_capped(resp, st.max_upstream_bytes)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(ReadError::TooLarge)) => {
+            return fail(StatusCode::BAD_GATEWAY, "upstream response too large");
+        }
+        Ok(Err(ReadError::Upstream(e))) => {
+            eprintln!("upstream error: {}", e);
+            return fail(StatusCode::BAD_GATEWAY, "upstream error");
+        }
+        Err(_) => {
+            eprintln!("upstream body did not finish within {:?}", st.request_timeout);
+            return fail(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
+        }
+    };
+    st.ops.audit_with_tool(
+        EVENT_ALLOW,
+        Some(&claims.cid),
+        &method_name,
+        path,
+        status.as_u16(),
+        latency(),
+        tool_for_audit,
+    );
+    // The default path: every real tool call earns a signed receipt, computed
+    // from the exact bytes on the wire.
+    if is_tool_call {
+        let result_hash = receipts::result_hash_of(&bytes);
+        st.ledger.emit(&claims.cid, &tool_name, args_hash.clone(), result_hash, "allow", None);
+    }
+    build_response(status, &resp_headers, Body::from(bytes))
+}
+
+/// Refuse a request on its shape (method, path, origin) before reading its
+/// body. Audited and receipted like any other denial; no caller is known yet.
+fn early_denial(
+    st: &AppState,
+    event: &'static str,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+    msg: &'static str,
+    started: Instant,
+) -> Response {
+    st.ops
+        .audit_with_tool(event, None, method, path, status.as_u16(), started.elapsed().as_millis() as u64, None);
+    st.metrics.record(event);
+    st.ledger.emit("unknown", "unknown", receipts::empty_hash(), receipts::empty_hash(), event, None);
+    (status, msg).into_response()
+}
+
+/// Copy an upstream response, minus hop-by-hop headers, into an axum response.
+fn build_response(status: StatusCode, resp_headers: &reqwest::header::HeaderMap, body: Body) -> Response {
+    let mut builder = Response::builder().status(status);
+    for (k, v) in resp_headers.iter() {
+        if header_is_stripped(k.as_str()) {
+            continue;
+        }
+        builder = builder.header(k.clone(), v.clone());
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "response build error").into_response())
+}
+
+/// True for a `text/event-stream` response (parameters after `;` ignored).
+fn is_event_stream(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|c| c.split(';').next())
+        .map_or(false, |base| base.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+enum ReadError {
+    TooLarge,
+    Upstream(reqwest::Error),
+}
+
+/// Read a response body, giving up as soon as it exceeds `max` bytes. (A
+/// chunked response has no Content-Length to check up front, and reading it
+/// whole before looking at its size let one upstream response use unbounded
+/// memory.)
+async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Bytes, ReadError> {
+    let mut stream = Box::pin(resp.bytes_stream());
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ReadError::Upstream)?;
+        if buf.len() + chunk.len() > max {
+            return Err(ReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+/// Bookkeeping for one streamed (SSE) response. It hashes the bytes as they
+/// pass and writes the receipt exactly once, whichever way the stream ends:
+/// `allow` (upstream finished cleanly), `upstream_error` (upstream failed, went
+/// quiet, ran too long or too big) or `client_aborted` (the caller went away,
+/// which drops this value). The receipt's `result_hash` is the SHA-256 of the
+/// raw bytes forwarded, since a stream has no canonical JSON form.
+struct StreamTail {
+    st: Arc<AppState>,
+    cid: String,
+    tool: Option<String>,
+    args_hash: String,
+    method: String,
+    path: String,
+    started: Instant,
+    hasher: Option<Sha256>,
+    finished: bool,
+}
+
+impl StreamTail {
+    fn finish(&mut self, decision: &str) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let result_hash = self
+            .hasher
+            .take()
+            .map(|h| format!("sha256:{:x}", h.finalize()))
+            .unwrap_or_else(receipts::empty_hash);
+        if decision != "allow" {
+            // The "allow" audit record was written when the stream opened; a
+            // bad ending gets its own record.
+            self.st.ops.audit_with_tool(
+                decision,
+                Some(&self.cid),
+                &self.method,
+                &self.path,
+                200,
+                self.started.elapsed().as_millis() as u64,
+                self.tool.as_deref(),
+            );
+        }
+        if let Some(tool) = &self.tool {
+            self.st
+                .ledger
+                .emit(&self.cid, tool, self.args_hash.clone(), result_hash, decision, None);
+        }
+    }
+}
+
+impl Drop for StreamTail {
+    fn drop(&mut self) {
+        // Reached without `finish` only when the response body was dropped
+        // mid-stream, i.e. the client disconnected.
+        self.finish("client_aborted");
+    }
+}
+
+fn stream_error(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, msg)
+}
+
+/// Turn an upstream SSE response into a streaming axum body with a byte cap
+/// and an overall deadline. Ending the body with an error makes hyper abort
+/// the connection, so the client sees a truncated stream rather than a
+/// clean-looking one.
+fn sse_body(resp: reqwest::Response, tail: StreamTail, max_bytes: usize, max_duration: Duration) -> Body {
+    let deadline = tokio::time::Instant::now() + max_duration;
+    let inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        Box::pin(resp.bytes_stream());
+    let state = Some((inner, tail, 0usize));
+    Body::from_stream(futures_util::stream::unfold(state, move |state| async move {
+        let (mut inner, mut tail, sent) = state?;
+        match tokio::time::timeout_at(deadline, inner.next()).await {
+            Err(_) => {
+                tail.finish("upstream_error");
+                Some((Err(stream_error("stream exceeded stream_max_secs")), None))
+            }
+            Ok(None) => {
+                tail.finish("allow");
+                None
+            }
+            Ok(Some(Err(e))) => {
+                eprintln!("upstream stream error: {}", e);
+                tail.finish("upstream_error");
+                Some((Err(stream_error("upstream stream error")), None))
+            }
+            Ok(Some(Ok(chunk))) => {
+                let sent = sent + chunk.len();
+                if sent > max_bytes {
+                    tail.finish("upstream_error");
+                    return Some((Err(stream_error("stream exceeded max_stream_bytes")), None));
+                }
+                if let Some(h) = tail.hasher.as_mut() {
+                    h.update(&chunk);
+                }
+                Some((Ok(chunk), Some((inner, tail, sent))))
+            }
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -1015,6 +1417,17 @@ mod tests {
     }
 
     fn test_state_with(resource_metadata_url: Option<String>) -> (Arc<AppState>, String, String) {
+        let (state, invoke, admin) = base_state(resource_metadata_url, Config::default());
+        (Arc::new(state), invoke, admin)
+    }
+
+    fn permissive_guard() -> EgressGuard {
+        EgressGuard { allow_private: true, allowed_hosts: vec![] }
+    }
+
+    /// A mutable state for tests that need to adjust fields (upstream address,
+    /// stream limits, a receipt ledger) before wrapping it in an `Arc`.
+    fn base_state(resource_metadata_url: Option<String>, cfg: Config) -> (AppState, String, String) {
         let (sk, vk) = mcpn_auth::generate_keypair();
         let mut tools = std::collections::HashMap::new();
         tools.insert("admin".to_string(), "mcp:admin".to_string());
@@ -1025,7 +1438,7 @@ mod tests {
             upstream: "http://127.0.0.1:1".to_string(),
             scope: INVOKE.to_string(),
             policy: ToolPolicy::new(INVOKE).with_tools(tools),
-            client: build_client(&Config::default()),
+            client: build_client(&cfg, permissive_guard()),
             max_headers: 64,
             allow_private_upstream: true,
             allowed_upstream_hosts: vec![],
@@ -1034,8 +1447,481 @@ mod tests {
             max_upstream_bytes: 1 << 20,
             ledger: ReceiptLedger::disabled(),
             resource_metadata_url,
+            request_timeout: Duration::from_secs(5),
+            stream_max: Duration::from_secs(30),
+            max_stream_bytes: 1 << 20,
+            allowed_origins: vec![],
+            allowed_paths: vec![],
+            sessions: sessions::SessionTable::default(),
         };
-        (Arc::new(state), mint(&sk, &[INVOKE]), mint(&sk, &[INVOKE, "mcp:admin"]))
+        TEST_KEY.with(|k| *k.borrow_mut() = Some(sk.clone()));
+        (state, mint(&sk, &[INVOKE]), mint(&sk, &[INVOKE, "mcp:admin"]))
+    }
+
+    thread_local! {
+        /// Signing key of the most recent `base_state`, so a test can mint a
+        /// token for a second caller. (Tests run on their own threads.)
+        static TEST_KEY: std::cell::RefCell<Option<mcpn_auth::SigningKey>> = std::cell::RefCell::new(None);
+    }
+
+    /// A valid token for caller `cid` against the state last built on this thread.
+    fn token_for(cid: &str) -> String {
+        TEST_KEY.with(|k| {
+            let sk = k.borrow().clone().expect("base_state ran first");
+            let now = mcpn_runtime::now_secs();
+            mcpn_auth::sign_token(
+                &mcpn_auth::Claims {
+                    cid: cid.to_string(),
+                    client: None,
+                    scopes: vec![INVOKE.to_string()],
+                    nbf: now - 10.0,
+                    exp: now + 300.0,
+                    jti: None,
+                },
+                &sk,
+            )
+        })
+    }
+
+    async fn send(st: &Arc<AppState>, method: Method, path: &str, headers: &[(&str, &str)], token: &str, body: &str) -> Response {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
+        for (k, v) in headers {
+            h.insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+        }
+        handle(State(st.clone()), method, path.parse().unwrap(), h, Bytes::from(body.to_string())).await
+    }
+
+    // --- request shape: method, path, origin, session ------------------
+
+    #[tokio::test]
+    async fn only_get_post_and_delete_are_forwarded() {
+        let (st, invoke, _) = test_state();
+        for m in [Method::PUT, Method::PATCH, Method::OPTIONS, Method::HEAD] {
+            let r = send(&st, m.clone(), "/mcp", &[], &invoke, "").await;
+            assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED, "{}", m);
+        }
+        // The three MCP methods get past the shape checks (closed port -> 502).
+        for m in [Method::GET, Method::POST, Method::DELETE] {
+            let r = send(&st, m.clone(), "/mcp", &[], &invoke, "").await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{}", m);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_path_allowlist_is_exact() {
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        s.allowed_paths = vec!["/mcp".to_string()];
+        let st = Arc::new(s);
+        for path in ["/admin", "/mcp/", "/mcp/../admin", "/%6dcp", "/mcpx", "/"] {
+            let r = send(&st, Method::POST, path, &[], &invoke, CALL_ECHO).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{} must not be forwarded", path);
+        }
+        // The allowed path passes, with or without a query string.
+        for path in ["/mcp", "/mcp?session=1"] {
+            let r = send(&st, Method::POST, path, &[], &invoke, CALL_ECHO).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{}", path);
+        }
+    }
+
+    /// The spec says servers MUST validate `Origin`. With nothing listed, any
+    /// request that carries one is refused; clients that send none are fine.
+    #[tokio::test]
+    async fn requests_with_an_unlisted_origin_are_refused() {
+        let (closed, closed_token, _) = test_state();
+        let r = send(&closed, Method::POST, "/mcp", &[("origin", "https://evil.example")], &closed_token, CALL_ECHO).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "nothing listed: every Origin is refused");
+
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        s.allowed_origins = vec!["https://app.example.com".to_string()];
+        let st = Arc::new(s);
+        let listed = send(&st, Method::POST, "/mcp", &[("origin", "HTTPS://APP.example.com")], &invoke, CALL_ECHO).await;
+        assert_eq!(listed.status(), StatusCode::BAD_GATEWAY, "listed origin is forwarded (case-insensitive)");
+        let other = send(&st, Method::POST, "/mcp", &[("origin", "https://app.example.com.evil.example")], &invoke, CALL_ECHO).await;
+        assert_eq!(other.status(), StatusCode::FORBIDDEN, "must be an exact match, not a prefix");
+        let null = send(&st, Method::POST, "/mcp", &[("origin", "null")], &invoke, CALL_ECHO).await;
+        assert_eq!(null.status(), StatusCode::FORBIDDEN);
+        let none = send(&st, Method::POST, "/mcp", &[], &invoke, CALL_ECHO).await;
+        assert_eq!(none.status(), StatusCode::BAD_GATEWAY, "no Origin header: not a browser, unaffected");
+    }
+
+    /// One caller cannot ride another's session, even if the upstream would let it.
+    #[tokio::test]
+    async fn a_session_cannot_be_used_by_another_caller() {
+        // The upstream opens session "s1" for whoever calls first.
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let body = br#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(body).await;
+        })
+        .await;
+        let (st, alice) = streaming_state(addr, |_| {});
+        let bob = token_for("bob");
+
+        let opened = send(&st, Method::POST, "/mcp", &[], &alice, CALL_ECHO).await;
+        assert_eq!(opened.status(), StatusCode::OK);
+        assert_eq!(opened.headers().get("mcp-session-id").unwrap(), "s1", "the session id still reaches the client");
+        assert_eq!(st.sessions.owner("s1").as_deref(), Some("alice"));
+
+        let hijack = send(&st, Method::POST, "/mcp", &[("mcp-session-id", "s1")], &bob, CALL_ECHO).await;
+        assert_eq!(hijack.status(), StatusCode::FORBIDDEN, "bob must not use alice's session");
+        // alice may; the upstream is gone now, so passing the check ends in 502.
+        let again = send(&st, Method::POST, "/mcp", &[("mcp-session-id", "s1")], &alice, CALL_ECHO).await;
+        assert_eq!(again.status(), StatusCode::BAD_GATEWAY);
+        // A session the proxy has never seen is the upstream's call, not ours.
+        let unknown = send(&st, Method::POST, "/mcp", &[("mcp-session-id", "never-seen")], &bob, CALL_ECHO).await;
+        assert_eq!(unknown.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    // --- fake upstreams over raw sockets ------------------------------
+
+    /// Read one HTTP request (head plus Content-Length body) so the socket can
+    /// be answered or closed without an unread-data reset.
+    async fn read_request(sock: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Serve exactly one connection with `script`.
+    async fn serve_once<F, Fut>(script: F) -> SocketAddr
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                read_request(&mut sock).await;
+                script(sock).await;
+            }
+        });
+        addr
+    }
+
+    const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
+    /// State wired to `addr` with a signing key so receipts are written.
+    fn streaming_state(addr: SocketAddr, tweak: impl FnOnce(&mut AppState)) -> (Arc<AppState>, String) {
+        streaming_state_cfg(addr, Config::default(), tweak)
+    }
+
+    fn streaming_state_cfg(
+        addr: SocketAddr,
+        cfg: Config,
+        tweak: impl FnOnce(&mut AppState),
+    ) -> (Arc<AppState>, String) {
+        let (mut s, invoke, _) = base_state(None, cfg);
+        s.upstream = format!("http://{}", addr);
+        s.ledger = ReceiptLedger::new(mcpn_runtime::SigningKey::from_bytes(&[7u8; 32]), "test-1".into());
+        tweak(&mut s);
+        (Arc::new(s), invoke)
+    }
+
+    /// (decision, result_hash) of the caller's single receipt.
+    fn only_receipt(st: &Arc<AppState>) -> (String, String) {
+        let seal = st.ledger.seal_for("alice").expect("a receipt was written");
+        assert_eq!(seal.receipts.len(), 1, "exactly one receipt per call");
+        let r = &seal.receipts[0];
+        (
+            r["decision"].as_str().unwrap().to_string(),
+            r["result_hash"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn hash_of(bytes: &[u8]) -> String {
+        format!("sha256:{}", mcpn_runtime::receipt::sha256_hex(bytes))
+    }
+
+    /// Regression: the proxy buffered whole responses, so an SSE event sent at
+    /// t=0 reached the client only when the stream ended.
+    #[tokio::test]
+    async fn sse_events_pass_through_as_they_arrive() {
+        use futures_util::StreamExt;
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(SSE_HEAD).await;
+            let _ = s.write_all(b"data: first\n\n").await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let _ = s.write_all(b"data: second\n\n").await;
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |_| {});
+
+        let t0 = Instant::now();
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
+        let mut body = Box::pin(resp.into_body().into_data_stream());
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"data: first\n\n");
+        assert!(t0.elapsed() < Duration::from_millis(500), "first event waited for the stream: {:?}", t0.elapsed());
+        assert!(st.ledger.seal_for("alice").is_none(), "no receipt until the stream ends");
+
+        let mut rest = Vec::new();
+        while let Some(chunk) = body.next().await {
+            rest.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(rest, b"data: second\n\n");
+        assert!(t0.elapsed() >= Duration::from_millis(650));
+        // One receipt, written at the end, over exactly the bytes delivered.
+        let (decision, hash) = only_receipt(&st);
+        assert_eq!(decision, "allow");
+        assert_eq!(hash, hash_of(b"data: first\n\ndata: second\n\n"));
+    }
+
+    /// If the caller hangs up mid-stream the call still earns its receipt.
+    #[tokio::test]
+    async fn a_client_that_disconnects_mid_stream_is_receipted() {
+        use futures_util::StreamExt;
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(SSE_HEAD).await;
+            let _ = s.write_all(b"data: first\n\n").await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |_| {});
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        let mut body = Box::pin(resp.into_body().into_data_stream());
+        assert_eq!(&body.next().await.unwrap().unwrap()[..], b"data: first\n\n");
+        drop(body);
+        let (decision, hash) = only_receipt(&st);
+        assert_eq!(decision, "client_aborted");
+        assert_eq!(hash, hash_of(b"data: first\n\n"), "covers what was actually forwarded");
+    }
+
+    #[tokio::test]
+    async fn a_stream_over_the_byte_cap_is_cut_off() {
+        use futures_util::StreamExt;
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(SSE_HEAD).await;
+            for _ in 0..3 {
+                let _ = s.write_all(b"data: first\n\n").await; // 13 bytes
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |s| s.max_stream_bytes = 20);
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        let mut body = Box::pin(resp.into_body().into_data_stream());
+        assert_eq!(&body.next().await.unwrap().unwrap()[..], b"data: first\n\n");
+        assert!(body.next().await.unwrap().is_err(), "the stream must end in an error, not look complete");
+        let (decision, hash) = only_receipt(&st);
+        assert_eq!(decision, "upstream_error");
+        assert_eq!(hash, hash_of(b"data: first\n\n"), "the over-cap chunk was not delivered, so not hashed");
+    }
+
+    #[tokio::test]
+    async fn a_stream_open_longer_than_stream_max_is_cut_off() {
+        use futures_util::StreamExt;
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(SSE_HEAD).await;
+            let _ = s.write_all(b"data: first\n\n").await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |s| s.stream_max = Duration::from_millis(400));
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        let mut body = Box::pin(resp.into_body().into_data_stream());
+        let _ = body.next().await.unwrap().unwrap();
+        let t = Instant::now();
+        assert!(body.next().await.unwrap().is_err());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(only_receipt(&st).0, "upstream_error");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_is_cut_off_by_the_idle_timeout() {
+        use futures_util::StreamExt;
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(SSE_HEAD).await;
+            let _ = s.write_all(b"data: first\n\n").await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+        let cfg = Config { stream_idle_timeout_secs: Some(1), ..Config::default() };
+        let (st, invoke) = streaming_state_cfg(addr, cfg, |_| {});
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        let mut body = Box::pin(resp.into_body().into_data_stream());
+        let _ = body.next().await.unwrap().unwrap();
+        let t = Instant::now();
+        assert!(body.next().await.unwrap().is_err());
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert_eq!(only_receipt(&st).0, "upstream_error");
+    }
+
+    /// Plain JSON responses keep the old behaviour: buffered, and hashed in
+    /// canonical form so the receipt does not depend on whitespace.
+    #[tokio::test]
+    async fn json_responses_are_still_buffered_with_a_canonical_hash() {
+        let body = br#"{"jsonrpc": "2.0", "id": 2, "result": {"ok": true}}"#;
+        let addr = serve_once(move |mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(body).await;
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |_| {});
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let got = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&got[..], &body[..]);
+        let (decision, hash) = only_receipt(&st);
+        assert_eq!(decision, "allow");
+        assert_eq!(hash, receipts::result_hash_of(body));
+    }
+
+    /// Regression: a chunked response has no Content-Length to check, and was
+    /// read whole before its size was looked at.
+    #[tokio::test]
+    async fn an_oversized_chunked_response_is_refused_while_reading() {
+        let addr = serve_once(|mut s| async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                .await;
+            for _ in 0..10 {
+                let _ = s.write_all(b"5\r\nhello\r\n").await;
+            }
+            let _ = s.write_all(b"0\r\n\r\n").await;
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |s| s.max_upstream_bytes = 20);
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(only_receipt(&st).0, "upstream_error");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_never_answers_times_out_with_504() {
+        let addr = serve_once(|s| async move {
+            let _held_open = s; // accept and read the request, then say nothing
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+        let (st, invoke) = streaming_state(addr, |s| s.request_timeout = Duration::from_millis(300));
+        let t = Instant::now();
+        let resp = post_raw(&st, Some(&invoke), CALL_ECHO.into()).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert_eq!(only_receipt(&st).0, "upstream_error");
+    }
+
+    // --- egress guard -------------------------------------------------
+
+    #[test]
+    fn extended_address_classes_are_blocked() {
+        for ip in [
+            "::ffff:127.0.0.1",       // IPv4-mapped loopback
+            "::ffff:10.0.0.1",        // IPv4-mapped private
+            "::ffff:169.254.169.254", // IPv4-mapped metadata
+            "64:ff9b::7f00:1",        // NAT64-embedded 127.0.0.1
+            "64:ff9b::a9fe:a9fe",     // NAT64-embedded 169.254.169.254
+            "100.64.0.1",             // carrier-grade NAT
+            "100.127.255.255",
+            "0.1.2.3",                // 0.0.0.0/8
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+            "192.0.0.8",
+            "198.18.0.1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(ip_is_blocked(&ip), "{} should be blocked", ip);
+        }
+        for ip in ["100.63.255.255", "100.128.0.1", "::ffff:8.8.8.8", "64:ff9b::808:808", "2606:4700:4700::1111", "198.20.0.1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!ip_is_blocked(&ip), "{} should be allowed", ip);
+        }
+    }
+
+    #[test]
+    fn the_guard_filters_resolved_addresses_unless_the_host_is_permitted() {
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let public: SocketAddr = "8.8.8.8:0".parse().unwrap();
+        let strict = EgressGuard::default();
+        assert_eq!(strict.filter("api.example.com", vec![local, public]), vec![public]);
+        assert!(strict.filter("api.example.com", vec![local]).is_empty());
+        let allowed = EgressGuard { allow_private: false, allowed_hosts: vec!["API.example.com".into()] };
+        assert_eq!(allowed.filter("api.example.com", vec![local, public]), vec![local, public]);
+        let open = EgressGuard { allow_private: true, allowed_hosts: vec![] };
+        assert_eq!(open.filter("x", vec![local]), vec![local]);
+    }
+
+    #[test]
+    fn the_per_request_check_never_does_dns() {
+        // No lookup happens, so a name that cannot resolve is not rejected here;
+        // hostnames are enforced at connect time by the client's resolver.
+        assert!(upstream_check("http://does-not-resolve.invalid/mcp", false, &[], &[], false).is_none());
+        // Everything else is still enforced per request.
+        assert!(upstream_check("http://127.0.0.1/mcp", false, &[], &[], false).is_some());
+        assert!(upstream_check("http://[::ffff:127.0.0.1]/mcp", false, &[], &[], false).is_some());
+        assert!(upstream_check("ftp://8.8.8.8/", false, &[], &[], false).is_some());
+        assert!(upstream_check("http://8.8.8.8:9/", false, &[], &[8000], false).is_some());
+    }
+
+    /// The resolver is what makes hostname upstreams safe: `localhost` resolves
+    /// to loopback, so a strict client must refuse to connect to it, while one
+    /// told to trust that exact host may.
+    #[tokio::test]
+    async fn the_client_refuses_hostnames_that_resolve_to_blocked_addresses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    read_request(&mut sock).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+        let url = format!("http://localhost:{}/", port);
+
+        let strict = build_client(&Config::default(), EgressGuard::default());
+        let err = strict.get(&url).send().await.expect_err("must not connect to loopback via a hostname");
+        assert!(format!("{:?}", err).contains("blocked"), "{:?}", err);
+
+        let trusted = build_client(
+            &Config::default(),
+            EgressGuard { allow_private: false, allowed_hosts: vec!["localhost".into()] },
+        );
+        assert_eq!(trusted.get(&url).send().await.expect("allowed host connects").status().as_u16(), 200);
     }
 
     async fn post_raw(st: &Arc<AppState>, token: Option<&str>, body: Vec<u8>) -> Response {
@@ -1149,7 +2035,7 @@ mod tests {
     /// would trigger the ignored-key warning.
     #[test]
     fn known_keys_cover_every_config_field() {
-        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
+        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nallowed_origins=[]\nallowed_paths=[]\nstream_idle_timeout_secs=1\nstream_max_secs=1\nmax_stream_bytes=1\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
         let cfg: Config = toml::from_str(sample).expect("sample parses into Config");
         assert!(cfg.resource_metadata_url.is_some());
         assert!(config_warnings(sample).is_empty(), "{:?}", config_warnings(sample));
@@ -1247,7 +2133,7 @@ mod tests {
                 });
             }
         });
-        let client = build_client(&Config::default());
+        let client = build_client(&Config::default(), permissive_guard());
         let resp = client
             .get(format!("http://{}/", addr))
             .send()

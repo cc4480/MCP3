@@ -21,6 +21,7 @@ commands:
   mint          mint a scoped Ed25519 bearer token
   config-check  validate a proxy/core TOML config (JSON result)
   doctor        check key files, ports, and config validity
+  audit-verify  verify the hash chain of audit log file(s)
   serve         validate config then run the sibling mcpn-core server
   proxy         validate config then run the sibling mcpn-proxy
 
@@ -62,6 +63,19 @@ checks: TOML parses, required fields + [tool_scopes] types,
   pubkey/jwks auth combo, key/TLS files exist and parse,
   listen/upstream ports reachable.
 exit: 0 all ok, 1 any problem";
+
+const AUDIT_VERIFY_HELP: &str = "mcpn audit-verify - verify the hash chain of audit log file(s)
+usage: mcpn audit-verify [--genesis] FILE [FILE...]
+
+Files must be given oldest first (rotated files are named
+audit.<unix-ms>-<NNN>.log, which sorts chronologically; the live file goes
+last). Every record's hash
+must match its content and chain from the one before it, across files.
+
+  --genesis   also require the first record to start a new chain (prev=GENESIS)
+
+prints: ok: <N> records, head <hash>   (exit 0)
+        FAIL: <file>: <reason>         (exit 2)";
 
 const SERVE_HELP: &str = "mcpn serve - run the sibling mcpn-core server
 usage: mcpn serve --config PATH [extra mcpn-core args...]
@@ -350,7 +364,8 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
         "allowed_upstream_ports", "allowed_response_content_types", "max_upstream_bytes",
         "pool_max_idle_per_host", "pool_idle_timeout_secs", "tcp_keepalive_secs",
         "request_timeout_secs", "connect_timeout_secs", "issuer_key", "policy_version",
-        "resource_metadata_url",
+        "resource_metadata_url", "stream_idle_timeout_secs", "stream_max_secs",
+        "max_stream_bytes", "allowed_origins", "allowed_paths",
     ];
     let known_core = [
         "listen", "scope", "rate", "burst", "audit_log", "pubkey", "jwks_url", "jwt_issuer",
@@ -693,6 +708,50 @@ fn cmd_doctor(args: &[String]) -> i32 {
     }
 }
 
+// --- audit-verify ---
+
+fn cmd_audit_verify(args: &[String]) -> i32 {
+    if args.is_empty() || flag(args, "--help") || flag(args, "-h") {
+        println!("{}", AUDIT_VERIFY_HELP);
+        return if args.is_empty() { 1 } else { 0 };
+    }
+    let require_genesis = flag(args, "--genesis");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if files.is_empty() {
+        eprintln!("error: no audit log files given\n{}", AUDIT_VERIFY_HELP);
+        return 1;
+    }
+    let mut prev: Option<String> = if require_genesis {
+        Some(mcpn_runtime::audit::GENESIS.to_string())
+    } else {
+        None
+    };
+    let mut total = 0usize;
+    for f in files {
+        let text = match std::fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read {}: {}", f, e);
+                return 1;
+            }
+        };
+        match mcpn_runtime::verify_chain(&text, prev.as_deref()) {
+            Ok(s) => {
+                total += s.records;
+                if s.head.is_some() {
+                    prev = s.head;
+                }
+            }
+            Err(e) => {
+                println!("FAIL: {}: {}", f, e);
+                return 2;
+            }
+        }
+    }
+    println!("ok: {} records, head {}", total, prev.as_deref().unwrap_or("-"));
+    0
+}
+
 // --- serve / proxy: validate then spawn the sibling binary ---
 
 fn sibling_bin(env_key: &str, name: &str) -> std::path::PathBuf {
@@ -783,6 +842,7 @@ fn main() {
         "mint" => cmd_mint(&rest),
         "config-check" => cmd_config_check(&rest),
         "doctor" => cmd_doctor(&rest),
+        "audit-verify" => cmd_audit_verify(&rest),
         "serve" => cmd_spawn(&rest, "core", "MCPN_CORE_BIN", "mcpn-core"),
         "proxy" => cmd_spawn(&rest, "proxy", "MCPN_PROXY_BIN", "mcpn-proxy"),
         "--help" | "-h" | "help" => {

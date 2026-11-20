@@ -47,8 +47,13 @@ Rules:
   of the args / result payload. Result hashes cover what was returned to the
   caller, so a receipt proves *what the agent saw*.
 - `decision` is one of `allow | deny_unauthorized | deny_scope | deny_rate |
-  deny_headers | deny_batch | deny_malformed | deny_budget | deny_pinned |
-  upstream_error`.
+  deny_headers | deny_batch | deny_malformed | deny_origin | deny_path |
+  deny_method | deny_session | deny_budget | deny_pinned | upstream_error |
+  client_aborted`. `client_aborted` is a streamed (SSE) response whose caller
+  disconnected before it ended; its `result_hash` covers only the bytes that
+  were delivered. For a streamed response `result_hash` is the SHA-256 of the
+  raw bytes (a stream has no canonical JSON form) and the receipt is written
+  when the stream ends.
   Deny decisions for requests that fail authentication are keyed to the
   `unknown` chain (chains are keyed by *verified* cid; the audit log retains
   the asserted cid wherever verification succeeded).
@@ -153,6 +158,10 @@ Tokens carry a verifiable lineage for human → orchestrator → sub-agent → t
 5. Lockfile generated on first connect; drift blocks by default.
 6. Delegation narrows scopes; revocation cascades (L3 only).
 7. `/metrics`-style counters for decisions; audit sink separate from ops logs.
+   The audit log MUST be a verifiable hash chain that survives restarts and
+   rotation (nothing deleted), MUST refuse to start if it cannot be opened, and
+   MUST surface write failures (readiness, counters) rather than lose records
+   silently. Reference: `mcpn audit-verify`.
 8. Proven by: unit tests for each deny path + a live drive (valid, expired,
    under-scoped, drifted, over-budget) with observed outputs.
 

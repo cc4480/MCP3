@@ -37,8 +37,26 @@ max_headers = 64
 rate = 100.0
 burst = 100.0
 
-# Structured JSON audit log (also always emitted to stderr)
+# Structured JSON audit log (also always emitted to stderr). Hash-chained JSONL:
+# the proxy refuses to start if the file cannot be opened; the chain continues
+# across restarts; at 10 MiB the file is renamed to audit.<unix-ms>-NNN.log
+# (never deleted) and a fresh one opened. Check it with
+#   mcpn audit-verify audit.<...>.log ... audit.log      (oldest first)
+# /readyz returns 503 while writes are failing; counters are on /metrics.
 # audit_log = "audit.log"
+
+# --- Request shape ---
+# Forward only these exact paths (query string ignored); anything else is 404.
+# Strongly recommended: with it empty, every path on the upstream is reachable
+# with the default scope, and a warning is printed at startup.
+# allowed_paths = ["/mcp"]
+# Only GET, POST and DELETE are forwarded (MCP's Streamable HTTP); others get 405.
+# The MCP spec requires validating `Origin`: a request carrying an Origin header
+# that is not listed here gets 403. Requests with no Origin (non-browser
+# clients) are unaffected. Default: none listed, so no browser origin is accepted.
+# allowed_origins = ["https://app.example.com"]
+# Mcp-Session-Id is bound to the caller that opened it: another caller
+# presenting it gets 403.
 
 # --- SSRF egress guard ---
 # Loopback / RFC1918 / link-local upstream addresses (including the
@@ -59,8 +77,19 @@ max_upstream_bytes = 4194304
 pool_max_idle_per_host = 8
 pool_idle_timeout_secs = 90
 tcp_keepalive_secs = 60
+# request_timeout_secs bounds the wait for response headers and for a normal
+# (non-streaming) response body. It is not a total timeout for SSE streams.
 request_timeout_secs = 30
 connect_timeout_secs = 10
+
+# --- Streaming ---
+# text/event-stream responses are passed through as they arrive (not buffered).
+# Their receipt is written when the stream ends: decision allow, upstream_error
+# (failed, silent, too long or too big) or client_aborted (the caller hung up),
+# with result_hash = SHA-256 of the raw bytes delivered.
+# stream_idle_timeout_secs = 300      # longest silence between chunks
+# stream_max_secs = 3600              # longest an SSE response may stay open
+# max_stream_bytes = 67108864         # cap per SSE response (64 MiB)
 
 # --- Execution receipts (the default path when set) ---
 # Ed25519 signing key for per-call receipts + GET /seal. One of:

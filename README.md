@@ -34,11 +34,12 @@ Speed + simplicity:
 
 ```bash
 python test_v3_improvements.py          # 4/4 passed (policy/metrics/JWK-dispatch mirrors)
-cargo test --workspace --offline       # 73 passed, 0 failed (auth 10, cli 2, core 7, proxy 23, runtime 31)
+cargo test --workspace --offline       # 101 passed, 0 failed (auth 10, cli 2, core 7, proxy 42, runtime 40)
 cargo test -p mcpn-auth --features jwt # 6/6 incl. ES256 accept + expired/tampered/oct/crv-mismatch reject
 python live_drive.py                   # 18/18 against real binaries (see below)
 cargo check --workspace                # zero warnings
-mcpn --help                            # unified CLI: keygen/mint/config-check/doctor/serve/proxy
+mcpn --help                            # unified CLI: keygen/mint/config-check/doctor/audit-verify/serve/proxy
+mcpn audit-verify audit.log            # check the audit log's hash chain (oldest file first)
 python verify_mcp3.py verify fixtures/session-test.mcp3r fixtures/session-test.pub
                                        # cross-language receipt check: Rust-signed, Python-verified
 python golden_check.py                 # golden vector reproduced byte-for-byte in Python

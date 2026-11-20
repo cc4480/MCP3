@@ -1,15 +1,16 @@
 //! Per-caller token-bucket rate limiting.
 //!
-//! Extracted from `ops.rs` (Step 2 of the MCP3 gap-audit build order,
-//! 2026-11-14) so the limiter lives in its own small module; behaviour is
-//! unchanged. Buckets are keyed by caller (the auth layer uses
-//! `cid` + scope), bounded by [`RATE_LIMITER_MAX_ENTRIES`] with
-//! idle-longest eviction, and the limiter fails open under lock
-//! contention (the caller audits that case).
+//! Buckets are keyed by caller (the auth layer uses `cid` + scope) and bounded
+//! by [`RATE_LIMITER_MAX_ENTRIES`] with idle-longest eviction.
+//!
+//! The limiter never fails open. An earlier version used `try_lock` and let a
+//! request through whenever the lock was contended, which meant that the busier
+//! the server (an attack, say), the less the limiter limited. The critical
+//! section is a handful of arithmetic operations behind a plain mutex, so
+//! waiting for it is cheap.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Upper bound on distinct rate-limit buckets (LRU-ish eviction past this).
 pub const RATE_LIMITER_MAX_ENTRIES: usize = 10_000;
@@ -24,7 +25,6 @@ pub struct RateLimiter {
     burst: f64,
     max_entries: usize,
     buckets: Mutex<HashMap<String, Bucket>>,
-    contention: AtomicU64,
 }
 
 impl RateLimiter {
@@ -34,29 +34,22 @@ impl RateLimiter {
             burst,
             max_entries: RATE_LIMITER_MAX_ENTRIES,
             buckets: Mutex::new(HashMap::new()),
-            contention: AtomicU64::new(0),
         }
     }
 
-    /// Outcome of a rate check that also reports lock contention.
-    pub fn allow_detailed(&self, key: &str, now: f64) -> AllowOutcome {
+    /// A poisoned lock only means another thread panicked mid-update of a few
+    /// floats; the map is still usable, so keep limiting rather than panic.
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Bucket>> {
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True when `key` may proceed at time `now` (seconds). A non-positive
+    /// rate disables limiting.
+    pub fn allow(&self, key: &str, now: f64) -> bool {
         if self.rate <= 0.0 {
-            return AllowOutcome {
-                allowed: true,
-                contended: false,
-            };
+            return true;
         }
-        let mut buckets = match self.buckets.try_lock() {
-            Ok(g) => g,
-            Err(_) => {
-                self.contention.fetch_add(1, Ordering::Relaxed);
-                // Fail open: never block a worker on limiter contention.
-                return AllowOutcome {
-                    allowed: true,
-                    contended: true,
-                };
-            }
-        };
+        let mut buckets = self.lock();
         if !buckets.contains_key(key) && buckets.len() >= self.max_entries {
             // LRU-ish eviction: drop the bucket idle the longest.
             if let Some(victim) = buckets
@@ -76,20 +69,10 @@ impl RateLimiter {
         bucket.last = now;
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
-            AllowOutcome {
-                allowed: true,
-                contended: false,
-            }
+            true
         } else {
-            AllowOutcome {
-                allowed: false,
-                contended: false,
-            }
+            false
         }
-    }
-
-    pub fn allow(&self, key: &str, now: f64) -> bool {
-        self.allow_detailed(key, now).allowed
     }
 
     /// Seconds until `key` regains a token (0 when currently allowed).
@@ -98,10 +81,7 @@ impl RateLimiter {
         if self.rate <= 0.0 {
             return 0;
         }
-        let buckets = match self.buckets.try_lock() {
-            Ok(g) => g,
-            Err(_) => return 1,
-        };
+        let buckets = self.lock();
         match buckets.get(key) {
             None => 0,
             Some(b) => {
@@ -116,25 +96,15 @@ impl RateLimiter {
         }
     }
 
-    /// Number of times `allow` failed open due to lock contention.
-    pub fn contention_count(&self) -> u64 {
-        self.contention.load(Ordering::Relaxed)
-    }
-
     pub fn bucket_count(&self) -> usize {
-        self.buckets.try_lock().map(|g| g.len()).unwrap_or(0)
+        self.lock().len()
     }
-}
-
-pub struct AllowOutcome {
-    pub allowed: bool,
-    /// True when the limiter was contended and failed open (audit it).
-    pub contended: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::RateLimiter;
+    use std::sync::Arc;
 
     #[test]
     fn burst_then_denied_then_refill() {
@@ -153,5 +123,34 @@ mod tests {
         let rl = RateLimiter::new(0.0, 0.0);
         assert!(rl.allow("a", 0.0));
         assert_eq!(rl.retry_after_secs("a", 0.0), 0);
+    }
+
+    /// Regression: under contention `try_lock` failed and the request was let
+    /// through, so concurrent callers could exceed the burst. With the clock
+    /// frozen there is no refill, so exactly `burst` requests may ever pass.
+    #[test]
+    fn concurrent_callers_never_exceed_the_burst() {
+        let rl = Arc::new(RateLimiter::new(0.001, 10.0));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let rl = Arc::clone(&rl);
+                std::thread::spawn(move || (0..200).filter(|_| rl.allow("shared", 100.0)).count())
+            })
+            .collect();
+        let allowed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(allowed, 10, "limiter must not fail open under contention");
+    }
+
+    #[test]
+    fn evicts_the_idlest_bucket_past_the_cap() {
+        let mut rl = RateLimiter::new(1.0, 1.0);
+        rl.max_entries = 3;
+        for (i, k) in ["a", "b", "c"].iter().enumerate() {
+            assert!(rl.allow(k, 100.0 + i as f64));
+        }
+        assert!(rl.allow("d", 110.0)); // evicts "a", the idlest
+        assert_eq!(rl.bucket_count(), 3);
+        // "a" starts over with a full bucket rather than keeping stale state.
+        assert!(rl.allow("a", 110.0));
     }
 }

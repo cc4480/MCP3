@@ -1120,11 +1120,13 @@ dependencies = [
  "axum",
  "axum-server",
  "bytes",
+ "futures-util",
  "mcpn-auth",
  "mcpn-runtime",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "toml",
 ]
