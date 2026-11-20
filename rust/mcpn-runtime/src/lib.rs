@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod challenge;
 pub mod metrics;
 pub mod ops;
 pub mod ratelimit;
@@ -9,7 +10,8 @@ pub mod receipt;
 pub mod scopes;
 pub mod timefmt;
 
-pub use auth::{AuthState, JwksBackend, Verifier};
+pub use auth::{AuthState, JwksBackend, JwksOptions, Verifier, UNKNOWN_CID};
+pub use challenge::{check_metadata_url, www_authenticate};
 pub use mcpn_auth::{SigningKey, VerifyingKey};
 pub use metrics::Metrics;
 pub use audit::{AUDIT_MAX_BYTES, AUDIT_QUEUE_CAP};

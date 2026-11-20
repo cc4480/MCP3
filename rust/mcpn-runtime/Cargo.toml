@@ -13,3 +13,7 @@ ed25519-dalek = "2"
 base64 = "0.22"
 sha2 = "0.10"
 thiserror = "1"
+
+[dev-dependencies]
+jsonwebtoken = "9"
+tokio = { workspace = true }

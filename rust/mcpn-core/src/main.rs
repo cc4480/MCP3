@@ -169,6 +169,7 @@ struct AppState {
     auth: AuthState,
     ops: Ops,
     scope: String,
+    resource_metadata_url: Option<String>,
 }
 
 /// Unauthenticated readiness probe.
@@ -237,6 +238,7 @@ async fn require_auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
+    let token_presented = !token.is_empty();
 
     match authorize_with_retry_after_tool(&st.auth, &st.ops, &st.scope, token, &method, &path, elapsed(), tool.as_deref()).await {
         Ok(claims) => {
@@ -253,6 +255,16 @@ async fn require_auth(
                 if let Ok(v) = header::HeaderValue::from_str(&retry.to_string()) {
                     resp.headers_mut().insert(header::RETRY_AFTER, v);
                 }
+            }
+            // 401/403 tell the client how to proceed (RFC 6750 / RFC 9728).
+            let challenge = mcpn_runtime::www_authenticate(
+                status,
+                token_presented,
+                &st.scope,
+                st.resource_metadata_url.as_deref(),
+            );
+            if let Some(Ok(v)) = challenge.map(|c| header::HeaderValue::from_str(&c)) {
+                resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
             }
             resp
         }
@@ -301,10 +313,12 @@ const KNOWN_KEYS: &[&str] = &[
     "jwt_audience",
     "tls_cert",
     "tls_key",
+    "resource_metadata_url",
 ];
 
 #[derive(Debug, Default, serde::Deserialize)]
 struct FileConfig {
+    resource_metadata_url: Option<String>,
     listen: Option<String>,
     scope: Option<String>,
     rate: Option<f64>,
@@ -339,6 +353,8 @@ struct HttpSettings {
     auth: AuthSource,
     /// `(cert, key)`; `None` means plaintext HTTP was asked for explicitly.
     tls: Option<(String, String)>,
+    /// RFC 9728 metadata URL advertised in `WWW-Authenticate` on 401/403.
+    resource_metadata_url: Option<String>,
 }
 
 /// Value of `--name VALUE`. A flag with no value is an error rather than being
@@ -466,6 +482,12 @@ fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, S
         }
     };
 
+    let resource_metadata_url =
+        value(args, "--resource-metadata-url")?.or(file.resource_metadata_url);
+    if let Some(u) = &resource_metadata_url {
+        mcpn_runtime::check_metadata_url(u)?;
+    }
+
     Ok(HttpSettings {
         listen,
         scope,
@@ -474,6 +496,7 @@ fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, S
         audit_log,
         auth,
         tls,
+        resource_metadata_url,
     })
 }
 
@@ -511,6 +534,7 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "mcpn-core",
         ),
         scope: settings.scope.clone(),
+        resource_metadata_url: settings.resource_metadata_url.clone(),
     });
 
     let protected = Router::new()
@@ -686,6 +710,22 @@ mod tests {
         assert_eq!(overridden.listen, "127.0.0.1:9001");
         assert_eq!(overridden.rate, 9.0);
         assert_eq!(overridden.burst, 7.0);
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn resource_metadata_url_is_validated() {
+        let ok = load(&["--pubkey", "k.pem", "--resource-metadata-url", "https://mcp.example.com/m"]).unwrap();
+        assert_eq!(ok.resource_metadata_url.as_deref(), Some("https://mcp.example.com/m"));
+        assert_eq!(load(&["--pubkey", "k.pem"]).unwrap().resource_metadata_url, None);
+        for bad in ["mcp.example.com/m", "ftp://x/y", "https://x/\"y"] {
+            let err = load(&["--pubkey", "k.pem", "--resource-metadata-url", bad]).unwrap_err();
+            assert!(err.contains("resource_metadata_url"), "{} -> {}", bad, err);
+        }
+        let f = temp_file("meta", "pubkey = \"k.pem\"\nresource_metadata_url = \"https://x/m\"\n");
+        let from_file = load(&["--config", f.to_str().unwrap()]).unwrap();
+        assert_eq!(from_file.resource_metadata_url.as_deref(), Some("https://x/m"));
+        assert!(config_warnings("resource_metadata_url = \"https://x/m\"").is_empty());
         let _ = std::fs::remove_file(&f);
     }
 

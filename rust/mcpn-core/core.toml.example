@@ -28,6 +28,10 @@ pubkey = "issuer_pub.pem"
 # echo = "mcp:tools:invoke"
 # exec = "mcp:tools:exec"
 
+# RFC 9728 protected-resource metadata URL, advertised in the
+# `WWW-Authenticate` header on 401/403. The document is hosted elsewhere.
+# resource_metadata_url = "https://mcp.example.com/.well-known/oauth-protected-resource"
+
 # tls_cert = "cert.pem"
 # tls_key = "key.pem"
 # audit_log = "audit.log"

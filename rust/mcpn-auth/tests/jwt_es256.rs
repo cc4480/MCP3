@@ -112,6 +112,27 @@ fn oct_jwk_rejects_fail_closed() {
 }
 
 #[test]
+fn token_without_a_subject_rejects() {
+    verify_jwt(&valid(), &jwks(), None, None).expect("control token must verify");
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(KID.to_string());
+    let claims = json!({"scope": "mcp:tools:invoke", "nbf": now() - 60, "exp": now() + 300});
+    let no_sub = encode(&header, &claims, &EncodingKey::from_ec_pem(TEST_PRIV_PEM.as_bytes()).unwrap()).unwrap();
+    assert!(verify_jwt(&no_sub, &jwks(), None, None).is_err());
+}
+
+#[test]
+fn only_an_unknown_kid_calls_for_a_jwks_refresh() {
+    use mcpn_auth::jwt::kid_needs_refresh;
+    let good = valid();
+    assert!(!kid_needs_refresh(&good, &jwks()), "known kid: a refetch cannot help");
+    assert!(kid_needs_refresh(&good, &jwks().replace(KID, "rotated")), "unknown kid: may be rotation");
+    assert!(kid_needs_refresh(&good, "not json"), "unusable JWKS");
+    assert!(!kid_needs_refresh("not.a.jwt", &jwks()), "garbage is never fixed by a refetch");
+    assert!(!kid_needs_refresh("", &jwks()));
+}
+
+#[test]
 fn ec_curve_must_match_the_token_alg() {
     let good = valid();
     verify_jwt(&good, &jwks(), None, None).expect("control token must verify");

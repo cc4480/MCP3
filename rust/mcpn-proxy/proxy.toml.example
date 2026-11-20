@@ -7,6 +7,15 @@ pubkey = "issuer_pub.pem"
 # jwks_url = "https://idp.example.com/.well-known/jwks.json"
 # jwt_issuer = "https://idp.example.com"
 # jwt_audience = "mcp-n"
+# Set exactly one of pubkey / jwks_url. With jwks_url, set jwt_issuer and
+# jwt_audience too (a warning is printed otherwise). The JWKS is fetched with a
+# 5 s timeout, cached for 5 min, and re-fetched at most once per 10 s, and only
+# when a token names a key id we do not hold. Tokens need a non-empty `sub`.
+
+# RFC 9728 protected-resource metadata URL, advertised in the
+# `WWW-Authenticate` header on 401/403 so MCP clients can discover how to get
+# a token. The document is hosted elsewhere; the proxy does not serve it.
+# resource_metadata_url = "https://mcp.example.com/.well-known/oauth-protected-resource"
 scope = "mcp:tools:invoke"
 
 # Per-tool scopes: calls to the named tool require that scope instead of
@@ -18,7 +27,8 @@ scope = "mcp:tools:invoke"
 echo = "mcp:tools:invoke"
 # exec = "mcp:tools:exec"
 
-# TLS (recommended for any remote deployment)
+# TLS (recommended for any remote deployment). Set both or neither: one
+# without the other is an error, never a silent fall back to plaintext.
 # tls_cert = "cert.pem"
 # tls_key = "key.pem"
 

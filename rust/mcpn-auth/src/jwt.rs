@@ -56,10 +56,14 @@ pub fn verify_jwt(
 
     let data = decode::<Value>(token, &decoding, &validation).map_err(|_| AuthError::BadSignature)?;
     let claims = data.claims;
+    // A token must say who it is for. Defaulting a missing `sub` to "unknown"
+    // put every anonymous token on one shared rate-limit bucket and receipt
+    // chain, the same one used for unauthenticated denials.
     let cid = claims
         .get("sub")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
+        .filter(|s| !s.is_empty())
+        .ok_or(AuthError::BadFormat)?
         .to_string();
     Ok(Claims {
         cid,
@@ -72,6 +76,26 @@ pub fn verify_jwt(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
     })
+}
+
+/// True when `token` names a `kid` that `jwks_json` does not contain (or the
+/// JWKS is unusable): the only situation where fetching a fresh JWKS could
+/// change a verification outcome (key rotation). A token that is not a JWT, has
+/// no `kid`, or names a key we already hold can never be fixed by a refetch, so
+/// it must not trigger one.
+pub fn kid_needs_refresh(token: &str, jwks_json: &str) -> bool {
+    let Some(kid) = decode_header(token).ok().and_then(|h| h.kid) else {
+        return false;
+    };
+    let Ok(jwks) = serde_json::from_str::<Value>(jwks_json) else {
+        return true;
+    };
+    match jwks.get("keys").and_then(|k| k.as_array()) {
+        Some(keys) => !keys
+            .iter()
+            .any(|k| k.get("kid").and_then(|v| v.as_str()) == Some(kid.as_str())),
+        None => true,
+    }
 }
 
 /// Reject `alg: none` and HMAC algorithms by inspecting the raw header JSON.

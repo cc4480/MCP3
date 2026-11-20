@@ -350,10 +350,11 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
         "allowed_upstream_ports", "allowed_response_content_types", "max_upstream_bytes",
         "pool_max_idle_per_host", "pool_idle_timeout_secs", "tcp_keepalive_secs",
         "request_timeout_secs", "connect_timeout_secs", "issuer_key", "policy_version",
+        "resource_metadata_url",
     ];
     let known_core = [
         "listen", "scope", "rate", "burst", "audit_log", "pubkey", "jwks_url", "jwt_issuer",
-        "jwt_audience", "tls_cert", "tls_key", "tool_scopes",
+        "jwt_audience", "tls_cert", "tls_key", "tool_scopes", "resource_metadata_url",
     ];
     let known = if kind == "proxy" { &known_proxy[..] } else { &known_core[..] };
     for k in t.keys() {
@@ -437,6 +438,16 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
                 "table of tool = \"scope\"",
                 ts.type_str(),
             )),
+        }
+    }
+
+    if let Some(u) = toml_str(v, "resource_metadata_url") {
+        if mcpn_runtime::check_metadata_url(u).is_err() {
+            errors.push(ConfigError::new(
+                "resource_metadata_url",
+                "absolute http(s) URL",
+                u,
+            ));
         }
     }
 

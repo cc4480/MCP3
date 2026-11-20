@@ -45,6 +45,10 @@ struct Config {
     jwks_url: Option<String>,
     jwt_issuer: Option<String>,
     jwt_audience: Option<String>,
+    /// RFC 9728 protected-resource metadata URL, advertised in the
+    /// `WWW-Authenticate` challenge on 401/403. The document itself is hosted
+    /// elsewhere; the proxy does not serve it.
+    resource_metadata_url: Option<String>,
     // --- SSRF egress guard ---
     /// Hostnames/IPs explicitly allowed as upstream (bypasses the
     /// private-address block). Default: empty.
@@ -92,6 +96,7 @@ struct AppState {
     allowed_response_content_types: Vec<String>,
     max_upstream_bytes: usize,
     ledger: ReceiptLedger,
+    resource_metadata_url: Option<String>,
 }
 
 /// Default port for an allowed scheme.
@@ -255,15 +260,150 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
+/// Flags that take a value. A trailing flag with no value used to be treated
+/// as absent, silently falling back to defaults.
+const VALUE_FLAGS: &[&str] = &[
+    "--config",
+    "--listen",
+    "--upstream",
+    "--pubkey",
+    "--scope",
+    "--max-body",
+    "--max-headers",
+    "--rate",
+    "--burst",
+    "--tls-cert",
+    "--tls-key",
+    "--audit-log",
+    "--jwks-url",
+    "--jwt-issuer",
+    "--jwt-audience",
+    "--issuer-key",
+    "--policy-version",
+    "--resource-metadata-url",
+];
+
+/// Keys the proxy reads from its config file; anything else gets a warning.
+const KNOWN_KEYS: &[&str] = &[
+    "listen",
+    "upstream",
+    "pubkey",
+    "scope",
+    "tool_scopes",
+    "tls_cert",
+    "tls_key",
+    "max_body",
+    "max_headers",
+    "rate",
+    "burst",
+    "audit_log",
+    "jwks_url",
+    "jwt_issuer",
+    "jwt_audience",
+    "resource_metadata_url",
+    "allowed_upstream_hosts",
+    "allow_private_upstream",
+    "allowed_upstream_ports",
+    "allowed_response_content_types",
+    "max_upstream_bytes",
+    "issuer_key",
+    "policy_version",
+    "pool_max_idle_per_host",
+    "pool_idle_timeout_secs",
+    "tcp_keepalive_secs",
+    "request_timeout_secs",
+    "connect_timeout_secs",
+];
+
+/// Report an invalid configuration and exit 2. Starting anyway on a weaker
+/// setup than the operator asked for (plaintext HTTP, default limits, a
+/// different auth source) is worse than not starting.
+fn config_exit(msg: &str) -> ! {
+    eprintln!("mcpn-proxy: {}", msg);
+    std::process::exit(2);
+}
+
+/// Reject command-line mistakes that used to fall back silently: a value flag
+/// with no value, and numeric flags that do not parse.
+fn check_flags(args: &[String]) -> Result<(), String> {
+    for name in VALUE_FLAGS {
+        if let Some(i) = args.iter().position(|a| a == name) {
+            if args.get(i + 1).is_none() {
+                return Err(format!("{} requires a value", name));
+            }
+        }
+    }
+    for name in ["--rate", "--burst"] {
+        if let Some(v) = arg(args, name) {
+            match v.parse::<f64>() {
+                Ok(n) if n.is_finite() => {}
+                _ => return Err(format!("{} expects a finite number, got {:?}", name, v)),
+            }
+        }
+    }
+    for name in ["--max-body", "--max-headers"] {
+        if let Some(v) = arg(args, name) {
+            if v.parse::<usize>().is_err() {
+                return Err(format!("{} expects a non-negative integer, got {:?}", name, v));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TLS needs both halves. One half used to mean plaintext HTTP.
+fn resolve_tls(
+    cert: Option<String>,
+    key: Option<String>,
+) -> Result<Option<(String, String)>, String> {
+    match (cert, key) {
+        (Some(c), Some(k)) => Ok(Some((c, k))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "tls_cert is set but tls_key is missing; refusing to fall back to plaintext HTTP"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "tls_key is set but tls_cert is missing; refusing to fall back to plaintext HTTP"
+                .to_string(),
+        ),
+    }
+}
+
+/// Exactly one token-verification source. Both used to mean "JWKS wins".
+fn check_auth_sources(jwks_url: &Option<String>, pubkey: &Option<String>) -> Result<(), String> {
+    if jwks_url.is_some() && pubkey.is_some() {
+        return Err("both a pubkey and a jwks_url are configured; set exactly one".to_string());
+    }
+    Ok(())
+}
+
+/// Warnings for config keys the proxy ignores (a typo in a security setting
+/// would otherwise be dropped silently).
+fn config_warnings(text: &str) -> Vec<String> {
+    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    table
+        .keys()
+        .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
+        .map(|k| format!("unknown field {:?} is ignored", k))
+        .collect()
+}
+
 fn load_config(path: &str) -> Config {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("cannot read config {}: {}", path, e);
         std::process::exit(2);
     });
-    toml::from_str(&text).unwrap_or_else(|e| {
+    let cfg: Config = toml::from_str(&text).unwrap_or_else(|e| {
         eprintln!("config parse error: {}", e);
         std::process::exit(2);
-    })
+    });
+    for w in config_warnings(&text) {
+        eprintln!("mcpn-proxy: warning: {}", w);
+    }
+    cfg
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -282,6 +422,7 @@ async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    check_flags(&args).unwrap_or_else(|e| config_exit(&e));
     let cfg = arg(&args, "--config")
         .map(|p| load_config(&p))
         .unwrap_or_default();
@@ -312,8 +453,25 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .or(cfg.burst)
         .unwrap_or(100.0);
-    let tls_cert = arg(&args, "--tls-cert").or(cfg.tls_cert);
-    let tls_key = arg(&args, "--tls-key").or(cfg.tls_key);
+    if scope.is_empty() {
+        config_exit("scope must not be empty");
+    }
+    if !rate.is_finite() || !burst.is_finite() {
+        config_exit(&format!(
+            "rate and burst must be finite numbers (rate={}, burst={})",
+            rate, burst
+        ));
+    }
+    let tls = resolve_tls(
+        arg(&args, "--tls-cert").or(cfg.tls_cert),
+        arg(&args, "--tls-key").or(cfg.tls_key),
+    )
+    .unwrap_or_else(|e| config_exit(&e));
+    let resource_metadata_url =
+        arg(&args, "--resource-metadata-url").or(cfg.resource_metadata_url);
+    if let Some(u) = &resource_metadata_url {
+        mcpn_runtime::check_metadata_url(u).unwrap_or_else(|e| config_exit(&e));
+    }
     let audit_log = arg(&args, "--audit-log").or(cfg.audit_log).map(PathBuf::from);
     let allow_private_upstream =
         args.iter().any(|a| a == "--allow-private-upstream") || cfg.allow_private_upstream;
@@ -339,13 +497,23 @@ async fn main() {
     }
 
     let jwks_url = arg(&args, "--jwks-url").or(cfg.jwks_url);
+    let pubkey_src = arg(&args, "--pubkey").or(cfg.pubkey);
+    check_auth_sources(&jwks_url, &pubkey_src).unwrap_or_else(|e| config_exit(&e));
     let jwt_issuer = arg(&args, "--jwt-issuer").or(cfg.jwt_issuer);
     let jwt_audience = arg(&args, "--jwt-audience").or(cfg.jwt_audience);
+    if jwks_url.is_some() {
+        if jwt_issuer.is_none() {
+            eprintln!("mcpn-proxy: warning: jwks_url without jwt_issuer: tokens from any issuer that signs with a listed key are accepted");
+        }
+        if jwt_audience.is_none() {
+            eprintln!("mcpn-proxy: warning: jwks_url without jwt_audience: tokens minted for any audience are accepted");
+        }
+    }
 
     let auth = if let Some(url) = jwks_url {
         AuthState::jwks(url, jwt_issuer, jwt_audience)
     } else {
-        let pubkey = match arg(&args, "--pubkey").or(cfg.pubkey) {
+        let pubkey = match pubkey_src {
             Some(p) => p,
             None => {
                 eprintln!("missing --pubkey (or provide --jwks-url for OIDC)");
@@ -400,6 +568,7 @@ async fn main() {
         allowed_response_content_types: cfg.allowed_response_content_types,
         max_upstream_bytes,
         ledger,
+        resource_metadata_url,
     });
 
     let app = Router::new()
@@ -411,8 +580,10 @@ async fn main() {
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state);
 
-    if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-        let addr: SocketAddr = listen.parse().expect("parse --listen address");
+    if let Some((cert, key)) = tls {
+        let addr: SocketAddr = listen.parse().unwrap_or_else(|e| {
+            config_exit(&format!("listen {:?} is not a host:port address: {}", listen, e))
+        });
         let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await
             .unwrap_or_else(|e| {
@@ -450,7 +621,7 @@ async fn main() {
 /// Map an authorize denial to a response, adding `Retry-After` on 429
 /// (Step 2 of the gap-audit build order: the runtime already computed the
 /// value; the HTTP edge must emit it).
-fn denied_response(status: u16, retry: u64) -> Response {
+fn denied_response(status: u16, retry: u64, challenge: Option<String>) -> Response {
     let mut resp = StatusCode::from_u16(status)
         .unwrap_or(StatusCode::UNAUTHORIZED)
         .into_response();
@@ -459,7 +630,16 @@ fn denied_response(status: u16, retry: u64) -> Response {
             resp.headers_mut().insert(header::RETRY_AFTER, v);
         }
     }
+    // 401/403 tell the client how to proceed (RFC 6750 / RFC 9728).
+    if let Some(Ok(v)) = challenge.map(|c| header::HeaderValue::from_str(&c)) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
     resp
+}
+
+/// `WWW-Authenticate` value for a denial of a request that needed `need`.
+fn challenge_for(st: &AppState, status: u16, token: &str, need: &str) -> Option<String> {
+    mcpn_runtime::www_authenticate(status, !token.is_empty(), need, st.resource_metadata_url.as_deref())
 }
 async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     let token = headers
@@ -474,7 +654,9 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl In
             st.metrics.render(),
         )
             .into_response(),
-        Err((status, _, retry)) => denied_response(status, retry),
+        Err((status, _, retry)) => {
+            denied_response(status, retry, challenge_for(&st, status, token, &st.scope))
+        }
     }
 }
 
@@ -490,7 +672,9 @@ async fn seal(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoR
         .unwrap_or("");
     let claims = match authorize_with_retry_after_tool(&st.auth, &st.ops, &st.scope, token, "GET", "/seal", 0, None).await {
         Ok(c) => c,
-        Err((status, _, retry)) => return denied_response(status, retry),
+        Err((status, _, retry)) => {
+            return denied_response(status, retry, challenge_for(&st, status, token, &st.scope))
+        }
     };
     match st.ledger.seal_for(&claims.cid) {
         Some(s) => (
@@ -607,7 +791,7 @@ async fn handle(
             // Denials get receipts too: the decision is exactly what an
             // auditor needs. No claims exist yet, so the chain is "unknown".
             st.ledger.emit("unknown", &tool_name, args_hash, receipts::empty_hash(), ev, None);
-            return denied_response(status, retry);
+            return denied_response(status, retry, challenge_for(&st, status, token, need));
         }
     };
 
@@ -827,6 +1011,10 @@ mod tests {
     /// local port: a request that passes every check ends in 502 (refused),
     /// which proves it was *forwarded*, while 400/403 prove it was stopped.
     fn test_state() -> (Arc<AppState>, String, String) {
+        test_state_with(None)
+    }
+
+    fn test_state_with(resource_metadata_url: Option<String>) -> (Arc<AppState>, String, String) {
         let (sk, vk) = mcpn_auth::generate_keypair();
         let mut tools = std::collections::HashMap::new();
         tools.insert("admin".to_string(), "mcp:admin".to_string());
@@ -845,17 +1033,126 @@ mod tests {
             allowed_response_content_types: vec![],
             max_upstream_bytes: 1 << 20,
             ledger: ReceiptLedger::disabled(),
+            resource_metadata_url,
         };
         (Arc::new(state), mint(&sk, &[INVOKE]), mint(&sk, &[INVOKE, "mcp:admin"]))
     }
 
-    async fn post(st: &Arc<AppState>, token: &str, body: Vec<u8>) -> StatusCode {
+    async fn post_raw(st: &Arc<AppState>, token: Option<&str>, body: Vec<u8>) -> Response {
         let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
+        if let Some(t) = token {
+            headers.insert(header::AUTHORIZATION, format!("Bearer {}", t).parse().unwrap());
+        }
         headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-        handle(State(st.clone()), Method::POST, "/mcp".parse().unwrap(), headers, Bytes::from(body))
-            .await
-            .status()
+        handle(State(st.clone()), Method::POST, "/mcp".parse().unwrap(), headers, Bytes::from(body)).await
+    }
+
+    async fn post(st: &Arc<AppState>, token: &str, body: Vec<u8>) -> StatusCode {
+        post_raw(st, Some(token), body).await.status()
+    }
+
+    fn www_auth(resp: &Response) -> Option<String> {
+        resp.headers()
+            .get(header::WWW_AUTHENTICATE)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    /// 401/403 must say what to do next (RFC 6750); other denials must not.
+    #[tokio::test]
+    async fn denials_carry_a_www_authenticate_challenge() {
+        let url = "https://mcp.example.com/.well-known/oauth-protected-resource";
+        let (st, invoke, _) = test_state_with(Some(url.to_string()));
+
+        let r = post_raw(&st, None, CALL_ECHO.into()).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let h = www_auth(&r).expect("401 needs a challenge");
+        assert!(h.starts_with(r#"Bearer realm="mcpn""#), "{}", h);
+        assert!(!h.contains("error="), "no credentials sent -> no error code: {}", h);
+        assert!(h.contains(&format!(r#"resource_metadata="{}""#, url)), "{}", h);
+
+        let r = post_raw(&st, Some("not.a.token"), CALL_ECHO.into()).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert!(www_auth(&r).unwrap().contains(r#"error="invalid_token""#));
+
+        let r = post_raw(&st, Some(&invoke), CALL_ADMIN.into()).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let h = www_auth(&r).expect("403 needs a challenge");
+        assert!(h.contains(r#"error="insufficient_scope""#) && h.contains(r#"scope="mcp:admin""#), "{}", h);
+
+        // A malformed body is a 400, not an auth problem: no challenge.
+        let r = post_raw(&st, Some(&invoke), b"not json".to_vec()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(www_auth(&r).is_none());
+    }
+
+    #[tokio::test]
+    async fn challenge_omits_resource_metadata_when_not_configured() {
+        let (st, _, _) = test_state();
+        let r = post_raw(&st, None, CALL_ECHO.into()).await;
+        assert_eq!(www_auth(&r).as_deref(), Some(r#"Bearer realm="mcpn""#));
+    }
+
+    // --- startup config rules (fail closed) ---------------------------
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Regression: these used to be swallowed and replaced by defaults.
+    #[test]
+    fn bad_flags_are_errors_not_defaults() {
+        assert!(check_flags(&args(&["--upstream", "http://x", "--rate", "50"])).is_ok());
+        for bad in [
+            &["--rate", "abc"][..],
+            &["--rate", "NaN"],
+            &["--burst", "inf"],
+            &["--max-body", "-1"],
+            &["--max-body", "lots"],
+            &["--max-headers", "1.5"],
+            &["--config"],
+            &["--upstream", "http://x", "--tls-cert"],
+            &["--resource-metadata-url"],
+        ] {
+            assert!(check_flags(&args(bad)).is_err(), "{:?} must be rejected", bad);
+        }
+    }
+
+    #[test]
+    fn half_specified_tls_never_falls_back_to_plaintext() {
+        assert_eq!(resolve_tls(None, None), Ok(None));
+        assert_eq!(
+            resolve_tls(Some("c".into()), Some("k".into())),
+            Ok(Some(("c".to_string(), "k".to_string())))
+        );
+        assert!(resolve_tls(Some("c".into()), None).unwrap_err().contains("tls_key is missing"));
+        assert!(resolve_tls(None, Some("k".into())).unwrap_err().contains("tls_cert is missing"));
+    }
+
+    #[test]
+    fn auth_source_must_be_unambiguous() {
+        let s = |x: &str| Some(x.to_string());
+        assert!(check_auth_sources(&s("https://idp/jwks"), &None).is_ok());
+        assert!(check_auth_sources(&None, &s("k.pem")).is_ok());
+        assert!(check_auth_sources(&None, &None).is_ok()); // reported separately as "missing"
+        assert!(check_auth_sources(&s("https://idp/jwks"), &s("k.pem")).is_err());
+    }
+
+    #[test]
+    fn ignored_config_keys_are_surfaced() {
+        let w = config_warnings("upstream = \"http://x\"\npubkey = \"k\"\nallowed_upstream_host = [\"a\"]\ntlscert = \"c\"\n");
+        assert_eq!(w.len(), 2, "{:?}", w);
+        assert!(w.iter().any(|m| m.contains("allowed_upstream_host\"")), "{:?}", w);
+        assert!(config_warnings("upstream = \"http://x\"\nresource_metadata_url = \"https://x/y\"\n").is_empty());
+    }
+
+    /// Every field of `Config` must be a known key, or its own file setting
+    /// would trigger the ignored-key warning.
+    #[test]
+    fn known_keys_cover_every_config_field() {
+        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
+        let cfg: Config = toml::from_str(sample).expect("sample parses into Config");
+        assert!(cfg.resource_metadata_url.is_some());
+        assert!(config_warnings(sample).is_empty(), "{:?}", config_warnings(sample));
     }
 
     const CALL_ADMIN: &str =
