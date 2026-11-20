@@ -1120,6 +1120,7 @@ dependencies = [
  "axum",
  "axum-server",
  "bytes",
+ "mcpn-auth",
  "mcpn-runtime",
  "reqwest",
  "serde",

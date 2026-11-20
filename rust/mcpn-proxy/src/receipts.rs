@@ -116,15 +116,12 @@ impl ReceiptLedger {
     }
 }
 
-/// Extract `(tool_name, args_hash)` from a `tools/call` request body.
-/// Returns None for anything else (lists, reads, prompts, garbage).
-pub fn tool_call_parts(body: &[u8]) -> Option<(String, String)> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if v.get("method").and_then(|m| m.as_str()) != Some("tools/call") {
-        return None;
-    }
-    let tool = v.get("params")?.get("name")?.as_str()?.to_string();
-    let args = v.get("params").and_then(|p| p.get("arguments")).cloned().unwrap_or(serde_json::Value::Null);
+/// Extract `(tool_name, args_hash)` from a message the strict classifier has
+/// already accepted. Returns None for anything that is not a `tools/call`
+/// (lists, reads, prompts, responses).
+pub fn tool_call_parts_of(msg: &serde_json::Value) -> Option<(String, String)> {
+    let tool = mcpn_runtime::tool_of(msg)?.to_string();
+    let args = msg.get("params").and_then(|p| p.get("arguments")).cloned().unwrap_or(serde_json::Value::Null);
     Some((tool, format!("sha256:{}", receipt::sha256_hex(&receipt::canonical_bytes(&args)))))
 }
 
@@ -141,12 +138,19 @@ pub fn result_hash_of(body: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn parts(body: &[u8]) -> Option<(String, String)> {
+        match mcpn_runtime::classify_body(body) {
+            mcpn_runtime::BodyKind::Message(v) => tool_call_parts_of(&v),
+            _ => None,
+        }
+    }
+
     #[test]
     fn parts_reject_non_calls() {
-        assert!(tool_call_parts(b"[]").is_none());
-        assert!(tool_call_parts(br#"{"method":"tools/list","params":{}}"#).is_none());
-        assert!(tool_call_parts(b"not json").is_none());
-        let (tool, _) = tool_call_parts(br#"{"method":"tools/call","params":{"name":"echo","arguments":{"msg":"hi"}}}"#).unwrap();
+        assert!(parts(b"[]").is_none());
+        assert!(parts(br#"{"method":"tools/list","params":{}}"#).is_none());
+        assert!(parts(b"not json").is_none());
+        let (tool, _) = parts(br#"{"method":"tools/call","params":{"name":"echo","arguments":{"msg":"hi"}}}"#).unwrap();
         assert_eq!(tool, "echo");
     }
 

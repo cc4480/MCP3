@@ -15,11 +15,11 @@ pub use metrics::Metrics;
 pub use audit::{AUDIT_MAX_BYTES, AUDIT_QUEUE_CAP};
 pub use timefmt::rfc3339_utc;
 pub use ops::{
-    now_secs, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_RATE, EVENT_DENY_SCOPE,
-    EVENT_DENY_UNAUTHORIZED, EVENT_LIMITER_CONTENTION, EVENT_UPSTREAM_ERROR,
+    now_secs, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED, EVENT_DENY_RATE,
+    EVENT_DENY_SCOPE, EVENT_DENY_UNAUTHORIZED, EVENT_LIMITER_CONTENTION, EVENT_UPSTREAM_ERROR,
 };
 pub use ratelimit::{AllowOutcome, RateLimiter, RATE_LIMITER_MAX_ENTRIES};
-pub use scopes::{ToolPolicy, tool_scope_for_body};
+pub use scopes::{classify_body, tool_of, BodyKind, ToolPolicy};
 
 use mcpn_auth::Claims;
 

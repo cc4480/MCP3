@@ -10,8 +10,10 @@ pubkey = "issuer_pub.pem"
 scope = "mcp:tools:invoke"
 
 # Per-tool scopes: calls to the named tool require that scope instead of
-# the default `scope` above. Unknown tools fall back to the default scope,
-# and JSON-RPC batch arrays are rejected outright (fail-closed).
+# the default `scope` above. Unknown tools fall back to the default scope.
+# JSON-RPC batch arrays and any body the proxy cannot parse strictly (BOM,
+# UTF-16, NaN, duplicate keys, nesting > 128, tools/call without a string
+# name) are rejected with 400, never forwarded (fail-closed).
 [tool_scopes]
 echo = "mcp:tools:invoke"
 # exec = "mcp:tools:exec"

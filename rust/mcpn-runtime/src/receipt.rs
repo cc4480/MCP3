@@ -123,7 +123,9 @@ pub fn load_signing_key_file(path: &str) -> Result<AuthSigningKey, String> {
         use base64::Engine as _;
         let der = STANDARD.decode(b64.trim()).map_err(|_| format!("bad PEM base64 in {}", path))?;
         const PREFIX: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-        if der.len() == 46 && der[..16] == PREFIX {
+        // 16-byte header + 32-byte seed = 48 bytes. (The header's own length
+        // byte, 0x2e, counts the 46 bytes *after* the 2-byte SEQUENCE tag.)
+        if der.len() == 48 && der[..16] == PREFIX {
             let mut seed = [0u8; 32];
             seed.copy_from_slice(&der[16..]);
             return Ok(AuthSigningKey::from_bytes(&seed));

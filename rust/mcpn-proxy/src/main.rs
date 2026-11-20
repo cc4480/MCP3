@@ -17,7 +17,8 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use mcpn_runtime::{
-    authorize_with_retry_after, authorize_with_retry_after_tool, AuthState, Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS,
+    authorize_with_retry_after, authorize_with_retry_after_tool, classify_body, AuthState, BodyKind,
+    Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED,
     EVENT_UPSTREAM_ERROR,
 };
 
@@ -179,18 +180,6 @@ fn header_is_stripped(name: &str) -> bool {
     }
 }
 
-/// JSON-RPC batch arrays must fail closed: they would otherwise fall
-/// through to the default scope and be forwarded whole.
-fn is_batch_body(body: &[u8]) -> bool {
-    if body.iter().all(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
-    matches!(
-        serde_json::from_slice::<serde_json::Value>(body),
-        Ok(serde_json::Value::Array(_))
-    )
-}
-
 /// Fail-closed upstream check. Returns None when `url` may be used,
 /// or Some(reason) when it must be refused.
 fn upstream_denied(
@@ -244,8 +233,13 @@ fn upstream_denied(
 
 /// Shared reqwest client with connection pooling and timeouts.
 /// Every knob is TOML-configurable; the fallbacks are safe defaults.
+///
+/// Redirects are never followed. The SSRF guard validates the configured
+/// upstream only; a followed `Location:` would reach hosts it never checked
+/// (cloud metadata, internal services). A 3xx is returned to the caller as-is.
 fn build_client(cfg: &Config) -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(cfg.pool_max_idle_per_host.unwrap_or(8))
         .pool_idle_timeout(Duration::from_secs(cfg.pool_idle_timeout_secs.unwrap_or(90)))
         .tcp_keepalive(Duration::from_secs(cfg.tcp_keepalive_secs.unwrap_or(60)))
@@ -547,11 +541,23 @@ async fn handle(
     let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let latency = || started.elapsed().as_millis() as u64;
 
-    // Tool identity for receipts. Non-tools/call, unparsable, and batch
-    // bodies fall back to ("unknown", empty hash) — fail closed downstream.
-    // Only real tools/call requests earn "allow" receipts; reads and lists
-    // are covered by the audit log, not the execution ledger.
-    let tool_parts = receipts::tool_call_parts(&body);
+    // One strict parse of the body drives scope selection, receipts, and
+    // whether the request is forwarded at all. A body the proxy cannot fully
+    // understand (not strict JSON, duplicate keys, too deep, not an object, a
+    // tools/call without a string tool name) is rejected below. It must never
+    // fall back to the default scope: the upstream's own parser may read such
+    // a body differently and run a tool this proxy never authorized.
+    let (message, body_denial) = match classify_body(&body) {
+        BodyKind::Empty => (None, None),
+        BodyKind::Message(v) => (Some(v), None),
+        BodyKind::Batch => (None, Some(("deny_batch", "batch requests are not supported"))),
+        BodyKind::Malformed(why) => (None, Some((EVENT_DENY_MALFORMED, why))),
+    };
+
+    // Tool identity for receipts. Only real tools/call requests earn "allow"
+    // receipts; reads and lists are covered by the audit log, not the
+    // execution ledger.
+    let tool_parts = message.as_ref().and_then(receipts::tool_call_parts_of);
     let is_tool_call = tool_parts.is_some();
     let (tool_name, args_hash) = tool_parts
         .unwrap_or_else(|| ("unknown".to_string(), receipts::empty_hash()));
@@ -563,13 +569,12 @@ async fn handle(
         return (StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "too many headers").into_response();
     }
 
-    // Batch arrays fail closed before auth/forwarding: they would
-    // otherwise fall through to the default scope and be forwarded whole.
-    if is_batch_body(&body) {
-        st.ops.audit_with_tool("deny_batch", None, &method_name, path, 400, latency(), if is_tool_call { Some(tool_name.as_str()) } else { None });
-        st.metrics.record("deny_batch");
-        st.ledger.emit("unknown", &tool_name, args_hash.clone(), receipts::empty_hash(), "deny_batch", None);
-        return (StatusCode::BAD_REQUEST, "batch requests are not supported").into_response();
+    // Batch arrays and malformed bodies fail closed before auth/forwarding.
+    if let Some((event, why)) = body_denial {
+        st.ops.audit_with_tool(event, None, &method_name, path, 400, latency(), None);
+        st.metrics.record(event);
+        st.ledger.emit("unknown", "unknown", receipts::empty_hash(), receipts::empty_hash(), event, None);
+        return (StatusCode::BAD_REQUEST, why).into_response();
     }
 
     let token = headers
@@ -580,11 +585,11 @@ async fn handle(
 
     // Per-tool scope: tools/call bodies require their mapped scope,
     // everything else falls back to the default `--scope`.
-    let need = mcpn_runtime::tool_scope_for_body(&st.policy, &body);
+    let need = st.policy.scope_for(if is_tool_call { Some(tool_name.as_str()) } else { None });
     let claims = match authorize_with_retry_after_tool(
         &st.auth,
         &st.ops,
-        &need,
+        need,
         token,
         &method_name,
         path,
@@ -786,15 +791,173 @@ mod tests {
     }
 
     #[test]
-    fn batch_arrays_are_rejected() {
-        assert!(is_batch_body(br#"[{"jsonrpc":"2.0"}]"#));
-        assert!(is_batch_body(b"  \n [ ] "));
-        assert!(!is_batch_body(
-            br#"{"jsonrpc":"2.0","method":"tools/call"}"#
+    fn body_classification_covers_batch_and_malformed() {
+        assert_eq!(classify_body(br#"[{"jsonrpc":"2.0"}]"#), BodyKind::Batch);
+        assert_eq!(classify_body(b"  \n [ ] "), BodyKind::Batch);
+        assert_eq!(classify_body(b""), BodyKind::Empty);
+        assert!(matches!(
+            classify_body(br#"{"jsonrpc":"2.0","method":"tools/list"}"#),
+            BodyKind::Message(_)
         ));
-        assert!(!is_batch_body(b""));
-        assert!(!is_batch_body(b"   "));
-        assert!(!is_batch_body(b"not json"));
+        // Unparsable bodies are rejected, not treated as "no tool".
+        assert!(matches!(classify_body(b"   "), BodyKind::Malformed(_)));
+        assert!(matches!(classify_body(b"not json"), BodyKind::Malformed(_)));
+    }
+
+    // --- handler-level regression tests -------------------------------
+
+    const INVOKE: &str = "mcp:tools:invoke";
+
+    fn mint(sk: &mcpn_auth::SigningKey, scopes: &[&str]) -> String {
+        let now = mcpn_runtime::now_secs();
+        mcpn_auth::sign_token(
+            &mcpn_auth::Claims {
+                cid: "alice".into(),
+                client: None,
+                scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                nbf: now - 10.0,
+                exp: now + 300.0,
+                jti: None,
+            },
+            sk,
+        )
+    }
+
+    /// State with `admin` gated behind `mcp:admin`. The upstream is a closed
+    /// local port: a request that passes every check ends in 502 (refused),
+    /// which proves it was *forwarded*, while 400/403 prove it was stopped.
+    fn test_state() -> (Arc<AppState>, String, String) {
+        let (sk, vk) = mcpn_auth::generate_keypair();
+        let mut tools = std::collections::HashMap::new();
+        tools.insert("admin".to_string(), "mcp:admin".to_string());
+        let state = AppState {
+            auth: AuthState::ed25519(vk),
+            ops: Ops::new(1000.0, 1000.0, None, "test"),
+            metrics: Metrics::new(),
+            upstream: "http://127.0.0.1:1".to_string(),
+            scope: INVOKE.to_string(),
+            policy: ToolPolicy::new(INVOKE).with_tools(tools),
+            client: build_client(&Config::default()),
+            max_headers: 64,
+            allow_private_upstream: true,
+            allowed_upstream_hosts: vec![],
+            allowed_upstream_ports: vec![],
+            allowed_response_content_types: vec![],
+            max_upstream_bytes: 1 << 20,
+            ledger: ReceiptLedger::disabled(),
+        };
+        (Arc::new(state), mint(&sk, &[INVOKE]), mint(&sk, &[INVOKE, "mcp:admin"]))
+    }
+
+    async fn post(st: &Arc<AppState>, token: &str, body: Vec<u8>) -> StatusCode {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {}", token).parse().unwrap());
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        handle(State(st.clone()), Method::POST, "/mcp".parse().unwrap(), headers, Bytes::from(body))
+            .await
+            .status()
+    }
+
+    const CALL_ADMIN: &str =
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"admin","arguments":{"cmd":"rm"}}}"#;
+    const CALL_ECHO: &str =
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"hi"}}}"#;
+
+    #[tokio::test]
+    async fn per_tool_scope_is_enforced_for_well_formed_calls() {
+        let (st, invoke, admin) = test_state();
+        assert_eq!(post(&st, &invoke, CALL_ADMIN.into()).await, StatusCode::FORBIDDEN);
+        // Passing authz means the request was forwarded (closed port -> 502).
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::BAD_GATEWAY);
+        assert_eq!(post(&st, &admin, CALL_ADMIN.into()).await, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            post(&st, &invoke, br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#.to_vec()).await,
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    /// Regression: with only `mcp:tools:invoke`, each of these used to be
+    /// forwarded to a lenient upstream that then ran `admin`.
+    #[tokio::test]
+    async fn parser_differential_bodies_never_reach_the_upstream() {
+        let (st, invoke, _) = test_state();
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(CALL_ADMIN.as_bytes());
+        let utf16: Vec<u8> = [0xFFu8, 0xFE]
+            .into_iter()
+            .chain(CALL_ADMIN.encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+        let deep = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"admin","arguments":{}1{}}}}}"#,
+            r#"{"a":"#.repeat(200),
+            "}".repeat(200)
+        );
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("NaN", CALL_ADMIN.replace("\"rm\"", "NaN").into_bytes()),
+            ("BOM", bom),
+            ("UTF-16", utf16),
+            ("depth 200", deep.into_bytes()),
+            (
+                "duplicate params.name",
+                br#"{"method":"tools/call","params":{"name":"echo","name":"admin"}}"#.to_vec(),
+            ),
+            (
+                "duplicate params",
+                br#"{"method":"tools/call","params":{"name":"echo"},"params":{"name":"admin"}}"#.to_vec(),
+            ),
+            ("non-string tool name", br#"{"method":"tools/call","params":{"name":["admin"]}}"#.to_vec()),
+        ];
+        for (label, body) in cases {
+            assert_eq!(
+                post(&st, &invoke, body).await,
+                StatusCode::BAD_REQUEST,
+                "{} must be rejected, not forwarded under the default scope",
+                label
+            );
+        }
+        assert_eq!(st.metrics.deny_malformed.load(std::sync::atomic::Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn batch_arrays_are_rejected_at_the_handler() {
+        let (st, _, admin) = test_state();
+        let batch = format!("[{}]", CALL_ADMIN);
+        assert_eq!(post(&st, &admin, batch.into_bytes()).await, StatusCode::BAD_REQUEST);
+    }
+
+    /// Regression: reqwest follows redirects by default, which let an upstream
+    /// 302 walk the proxy past its SSRF guard to an unchecked host.
+    #[tokio::test]
+    async fn upstream_redirects_are_not_followed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/internal\r\n\
+                              Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        let client = build_client(&Config::default());
+        let resp = client
+            .get(format!("http://{}/", addr))
+            .send()
+            .await
+            .expect("a followed redirect to the closed port would fail here");
+        assert_eq!(resp.status().as_u16(), 302, "3xx must be returned, not followed");
+        assert!(resp.headers().contains_key(header::LOCATION));
     }
 
     #[test]

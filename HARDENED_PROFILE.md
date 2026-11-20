@@ -47,7 +47,8 @@ Rules:
   of the args / result payload. Result hashes cover what was returned to the
   caller, so a receipt proves *what the agent saw*.
 - `decision` is one of `allow | deny_unauthorized | deny_scope | deny_rate |
-  deny_headers | deny_batch | deny_budget | deny_pinned | upstream_error`.
+  deny_headers | deny_batch | deny_malformed | deny_budget | deny_pinned |
+  upstream_error`.
   Deny decisions for requests that fail authentication are keyed to the
   `unknown` chain (chains are keyed by *verified* cid; the audit log retains
   the asserted cid wherever verification succeeded).
@@ -141,7 +142,12 @@ Tokens carry a verifiable lineage for human → orchestrator → sub-agent → t
 ## 7. Operational conformance checklist (for any implementer)
 
 1. All tool calls authenticated; default-deny on missing/ambiguous auth.
-2. Per-tool authorization enforced before the upstream call.
+2. Per-tool authorization enforced before the upstream call, on a request the
+   guard parsed strictly (one JSON object; no BOM/UTF-16, `NaN`, duplicate keys
+   or excessive nesting). A body the guard cannot fully parse MUST be rejected
+   (`deny_malformed`), never mapped to a default scope: the upstream's parser
+   may read it differently and run a tool the guard never authorized. The guard
+   MUST NOT follow upstream redirects.
 3. One chained receipt per call; Merkle root at session close; replay documented.
 4. Budgets enforced per tool with persisted counters (or explicit "unmetered").
 5. Lockfile generated on first connect; drift blocks by default.

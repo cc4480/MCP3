@@ -17,7 +17,9 @@ Security + spec:
 - `mcpn-runtime/src/scopes.rs` (new) — `ToolPolicy`: per-tool required
   scopes with fail-closed default; `tools/call` body -> tool-name parsing.
 - `mcpn-proxy/src/main.rs` — enforces the per-tool scope per request
-  (`tool_scope_for_body`), not one global scope; `[tool_scopes]` in TOML.
+  (`ToolPolicy::scope_for` on a strictly parsed body, `classify_body`), not one
+  global scope; `[tool_scopes]` in TOML. Bodies the proxy cannot parse strictly
+  are rejected (400 `deny_malformed`), and upstream redirects are not followed.
 
 Speed + simplicity:
 - `rust/Cargo.toml` (new workspace) — one `axum 0.8` line for proxy + core
@@ -32,7 +34,7 @@ Speed + simplicity:
 
 ```bash
 python test_v3_improvements.py          # 4/4 passed (policy/metrics/JWK-dispatch mirrors)
-cargo test --workspace --offline       # 21 passed, 0 failed (auth 6/6, proxy 9/9, runtime 6/6)
+cargo test --workspace --offline       # 42 passed, 0 failed (auth 8, cli 2, proxy 16, runtime 16)
 cargo test -p mcpn-auth --features jwt # 6/6 incl. ES256 accept + expired/tampered/oct/crv-mismatch reject
 python live_drive.py                   # 18/18 against real binaries (see below)
 cargo check --workspace                # zero warnings

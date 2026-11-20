@@ -22,6 +22,9 @@ pub const EVENT_DENY_UNAUTHORIZED: &str = "deny_unauthorized";
 pub const EVENT_DENY_SCOPE: &str = "deny_scope";
 pub const EVENT_DENY_RATE: &str = "deny_rate";
 pub const EVENT_DENY_HEADERS: &str = "deny_headers";
+/// Body is not strict single-document JSON (or a `tools/call` without a string
+/// tool name). Rejected rather than mapped to the default scope.
+pub const EVENT_DENY_MALFORMED: &str = "deny_malformed";
 pub const EVENT_UPSTREAM_ERROR: &str = "upstream_error";
 /// Emitted when the rate limiter was contended and failed open.
 pub const EVENT_LIMITER_CONTENTION: &str = "limiter_contention";

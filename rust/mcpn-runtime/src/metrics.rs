@@ -9,6 +9,7 @@ pub struct Metrics {
     pub deny_unauthorized: AtomicU64,
     pub deny_scope: AtomicU64,
     pub deny_rate: AtomicU64,
+    pub deny_malformed: AtomicU64,
 }
 
 impl Metrics {
@@ -19,6 +20,7 @@ impl Metrics {
             deny_unauthorized: AtomicU64::new(0),
             deny_scope: AtomicU64::new(0),
             deny_rate: AtomicU64::new(0),
+            deny_malformed: AtomicU64::new(0),
         }
     }
 
@@ -29,6 +31,7 @@ impl Metrics {
             "deny_unauthorized" => self.deny_unauthorized.fetch_add(1, Ordering::Relaxed),
             "deny_scope" => self.deny_scope.fetch_add(1, Ordering::Relaxed),
             "deny_rate" => self.deny_rate.fetch_add(1, Ordering::Relaxed),
+            "deny_malformed" => self.deny_malformed.fetch_add(1, Ordering::Relaxed),
             _ => 0,
         };
     }
@@ -41,12 +44,14 @@ impl Metrics {
              mcpn_allow_total {}\n\
              mcpn_deny_unauthorized_total {}\n\
              mcpn_deny_scope_total {}\n\
-             mcpn_deny_rate_total {}\n",
+             mcpn_deny_rate_total {}\n\
+             mcpn_deny_malformed_total {}\n",
             self.requests.load(Ordering::Relaxed),
             self.allow.load(Ordering::Relaxed),
             self.deny_unauthorized.load(Ordering::Relaxed),
             self.deny_scope.load(Ordering::Relaxed),
             self.deny_rate.load(Ordering::Relaxed),
+            self.deny_malformed.load(Ordering::Relaxed),
         )
     }
 }

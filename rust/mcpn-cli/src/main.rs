@@ -349,7 +349,7 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
         "jwt_audience", "allowed_upstream_hosts", "allow_private_upstream",
         "allowed_upstream_ports", "allowed_response_content_types", "max_upstream_bytes",
         "pool_max_idle_per_host", "pool_idle_timeout_secs", "tcp_keepalive_secs",
-        "request_timeout_secs", "connect_timeout_secs",
+        "request_timeout_secs", "connect_timeout_secs", "issuer_key", "policy_version",
     ];
     let known_core = [
         "listen", "scope", "rate", "burst", "audit_log", "pubkey", "jwks_url", "jwt_issuer",
@@ -784,4 +784,68 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mcpn-cli-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    /// Regression: the proxy's `issuer_key` loader rejected the PEM that
+    /// `mcpn keygen` writes by default (it expected 46 DER bytes, keygen
+    /// writes 48), so the documented keygen -> issuer_key path exited with
+    /// "not an Ed25519 PKCS8 PEM". Writer and reader are tested together here.
+    #[test]
+    fn keygen_output_loads_as_proxy_issuer_key_and_pubkey() {
+        for format in ["pem", "raw"] {
+            let dir = scratch_dir(format);
+            let priv_path = dir.join("issuer.key");
+            let pub_path = dir.join("issuer_pub.pem");
+            let args: Vec<String> = [
+                "--format",
+                format,
+                "--priv",
+                priv_path.to_str().unwrap(),
+                "--pub",
+                pub_path.to_str().unwrap(),
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            assert_eq!(cmd_keygen(&args), 0, "keygen --format {}", format);
+
+            // What `mcpn mint` reads.
+            let seed = load_seed(priv_path.to_str().unwrap()).expect("mint-side loader");
+            // What the proxy's `issuer_key` reads.
+            let sk = mcpn_runtime::receipt::load_signing_key_file(priv_path.to_str().unwrap())
+                .unwrap_or_else(|e| panic!("proxy issuer_key loader rejects keygen --format {}: {}", format, e));
+            assert_eq!(sk.to_bytes(), seed, "both loaders must agree on the seed ({})", format);
+            // What the proxy/core `pubkey` reads.
+            let vk = mcpn_auth::parse_verifying_key(&std::fs::read_to_string(&pub_path).unwrap())
+                .expect("pubkey loader");
+            assert_eq!(vk, sk.verifying_key(), "pub file must match the private key ({})", format);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn config_check_knows_issuer_key_fields() {
+        let parsed: toml::Value = toml::from_str(
+            "upstream = \"http://127.0.0.1:8000\"\npubkey = \"k.pem\"\nissuer_key = \"i.key\"\npolicy_version = \"1\"\n",
+        )
+        .unwrap();
+        let (errors, warnings) = validate("proxy", &parsed);
+        assert!(errors.is_empty(), "{:?}", errors);
+        assert!(warnings.is_empty(), "issuer_key/policy_version are honoured: {:?}", warnings);
+    }
 }

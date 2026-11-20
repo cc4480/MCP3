@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use crate::timefmt::rfc3339_utc;
 
 use crate::ops::{
-    now_secs, EVENT_DENY_HEADERS, EVENT_DENY_RATE, EVENT_DENY_SCOPE,
+    now_secs, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED, EVENT_DENY_RATE, EVENT_DENY_SCOPE,
     EVENT_DENY_UNAUTHORIZED, EVENT_UPSTREAM_ERROR,
 };
 
@@ -34,6 +34,7 @@ pub(crate) fn is_critical_event(event: &str) -> bool {
             | EVENT_DENY_SCOPE
             | EVENT_DENY_RATE
             | EVENT_DENY_HEADERS
+            | EVENT_DENY_MALFORMED
             | EVENT_UPSTREAM_ERROR
     )
 }
