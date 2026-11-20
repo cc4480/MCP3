@@ -314,11 +314,14 @@ const KNOWN_KEYS: &[&str] = &[
     "tls_cert",
     "tls_key",
     "resource_metadata_url",
+    "revoked_jtis_file",
 ];
 
 #[derive(Debug, Default, serde::Deserialize)]
 struct FileConfig {
     resource_metadata_url: Option<String>,
+    /// File of revoked token ids, appended to by `mcpn revoke`.
+    revoked_jtis_file: Option<String>,
     listen: Option<String>,
     scope: Option<String>,
     rate: Option<f64>,
@@ -334,7 +337,8 @@ struct FileConfig {
 
 #[derive(Debug)]
 enum AuthSource {
-    Pubkey(String),
+    /// Local Ed25519 issuer key; `audience` is what tokens must be minted for.
+    Pubkey { path: String, audience: Option<String> },
     Jwks {
         url: String,
         issuer: Option<String>,
@@ -355,6 +359,7 @@ struct HttpSettings {
     tls: Option<(String, String)>,
     /// RFC 9728 metadata URL advertised in `WWW-Authenticate` on 401/403.
     resource_metadata_url: Option<String>,
+    revoked_jtis_file: Option<String>,
 }
 
 /// Value of `--name VALUE`. A flag with no value is an error rather than being
@@ -456,7 +461,10 @@ fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, S
             issuer: value(args, "--jwt-issuer")?.or(file.jwt_issuer),
             audience: value(args, "--jwt-audience")?.or(file.jwt_audience),
         },
-        (None, Some(path)) => AuthSource::Pubkey(path),
+        (None, Some(path)) => AuthSource::Pubkey {
+            path,
+            audience: value(args, "--jwt-audience")?.or(file.jwt_audience),
+        },
         (None, None) => {
             return Err("usage: mcpn-core --transport http --listen 127.0.0.1:8080 \
                         (--pubkey issuer_pub.pem | --jwks-url URL)"
@@ -497,6 +505,7 @@ fn resolve_settings(args: &[String], file: FileConfig) -> Result<HttpSettings, S
         auth,
         tls,
         resource_metadata_url,
+        revoked_jtis_file: value(args, "--revoked-jtis-file")?.or(file.revoked_jtis_file),
     })
 }
 
@@ -511,12 +520,20 @@ async fn run_http(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             issuer,
             audience,
         } => AuthState::jwks(url.clone(), issuer.clone(), audience.clone()),
-        AuthSource::Pubkey(path) => {
+        AuthSource::Pubkey { path, audience } => {
             let pem = std::fs::read_to_string(path)
                 .unwrap_or_else(|e| config_exit(&format!("cannot read pubkey {}: {}", path, e)));
+            if audience.is_none() {
+                eprintln!("mcpn-core: warning: pubkey without jwt_audience: a token minted for any other server that trusts this issuer key is accepted; mint with `--aud` and set jwt_audience");
+            }
             AuthState::from_pem(&pem)
                 .unwrap_or_else(|e| config_exit(&format!("bad pubkey {}: {}", path, e)))
+                .with_audience(audience.clone())
         }
+    };
+    let auth = match &settings.revoked_jtis_file {
+        Some(p) => auth.with_revocation_file(std::path::PathBuf::from(p)),
+        None => auth,
     };
 
     let service: StreamableHttpService<McpN, LocalSessionManager> = StreamableHttpService::new(
@@ -654,8 +671,14 @@ mod tests {
         assert!(err.contains("exactly one"), "{}", err);
         assert!(matches!(
             load(&["--pubkey", "k.pem"]).unwrap().auth,
-            AuthSource::Pubkey(p) if p == "k.pem"
+            AuthSource::Pubkey { path, audience: None } if path == "k.pem"
         ));
+        match load(&["--pubkey", "k.pem", "--jwt-audience", "mcpn-prod"]).unwrap().auth {
+            AuthSource::Pubkey { audience, .. } => assert_eq!(audience.as_deref(), Some("mcpn-prod")),
+            other => panic!("expected pubkey auth, got {:?}", other),
+        }
+        let r = load(&["--pubkey", "k.pem", "--revoked-jtis-file", "revoked.txt"]).unwrap();
+        assert_eq!(r.revoked_jtis_file.as_deref(), Some("revoked.txt"));
         match load(&["--jwks-url", "https://idp/jwks", "--jwt-issuer", "https://idp"])
             .unwrap()
             .auth

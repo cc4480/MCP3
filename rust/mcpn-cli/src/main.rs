@@ -22,6 +22,8 @@ commands:
   config-check  validate a proxy/core TOML config (JSON result)
   doctor        check key files, ports, and config validity
   audit-verify  verify the hash chain of audit log file(s)
+  receipts-verify  verify a stored receipt chain against the issuer key
+  revoke        revoke a token by id (server picks it up without a restart)
   serve         validate config then run the sibling mcpn-core server
   proxy         validate config then run the sibling mcpn-proxy
 
@@ -37,14 +39,19 @@ usage: mcpn keygen [--priv PATH] [--pub PATH] [--format pem|raw] [--force]
   --force         overwrite existing output files";
 
 const MINT_HELP: &str = "mcpn mint - mint a scoped Ed25519 bearer token
-usage: mcpn mint --key PRIV [--cid ID] [--scope S]... [--ttl SECS] [--client NAME]
+usage: mcpn mint --key PRIV [--cid ID] [--scope S]... [--ttl SECS] [--client NAME] [--aud AUD]
 
   --key PRIV      issuer private key (PEM PKCS8 from keygen, or raw seed file)
   --cid ID        caller id claim (default: mcpn-cli)
   --scope S       scope claim; repeatable, comma-separated
                   (default: mcp:tools:invoke)
   --ttl SECS      lifetime in seconds (default: 3600)
-  --client NAME   optional client claim";
+  --client NAME   optional client claim
+  --aud AUD       audience: the server this token is for. A server configured
+                  with a matching `jwt_audience` rejects tokens minted for
+                  any other audience.
+
+Every token gets a random `jti`, printed on stderr, for `mcpn revoke`.";
 
 const CONFIG_CHECK_HELP: &str = "mcpn config-check - validate a proxy/core TOML config
 usage: mcpn config-check --config PATH [--kind proxy|core|auto]
@@ -76,6 +83,20 @@ must match its content and chain from the one before it, across files.
 
 prints: ok: <N> records, head <hash>   (exit 0)
         FAIL: <file>: <reason>         (exit 2)";
+
+const RECEIPTS_VERIFY_HELP: &str = "mcpn receipts-verify - verify a stored receipt chain
+usage: mcpn receipts-verify --pub KEY [--genesis] FILE [FILE...]
+
+FILE is a per-caller chain written by the proxy's `receipts_dir` (one signed
+receipt per line). KEY is the issuer public key (PEM or base64url, as for
+`pubkey`). Every receipt's hash and signature must verify under KEY and chain
+from the one before it, across files given in order.
+
+  --pub KEY   issuer public key (required)
+  --genesis   also require the first receipt to start the chain (GENESIS)
+
+prints: ok: <N> receipts, head <hash>, merkle root <root>   (exit 0)
+        FAIL: <file>: <reason>                               (exit 2)";
 
 const SERVE_HELP: &str = "mcpn serve - run the sibling mcpn-core server
 usage: mcpn serve --config PATH [extra mcpn-core args...]
@@ -302,17 +323,120 @@ fn cmd_mint(args: &[String]) -> i32 {
         }
     };
     let sk = mcpn_auth::SigningKey::from_bytes(&seed);
+    let aud = opt(args, "--aud");
+    if aud.as_deref() == Some("") {
+        eprintln!("error: --aud must not be empty");
+        return 1;
+    }
+    let (token, jti) = mint_token(&sk, cid, client, scopes, ttl, aud);
+    println!("{}", token);
+    // The token id, so the token can be revoked later with `mcpn revoke`. On
+    // stderr so `TOKEN=$(mcpn mint ...)` still captures only the token.
+    eprintln!("jti: {}", jti);
+    0
+}
+
+/// Mint a token with a fresh `jti` (so it can be revoked). Returns
+/// `(token, jti)`.
+fn mint_token(
+    sk: &mcpn_auth::SigningKey,
+    cid: String,
+    client: Option<String>,
+    scopes: Vec<String>,
+    ttl: f64,
+    aud: Option<String>,
+) -> (String, String) {
     let now = now_secs();
+    let jti = mcpn_auth::random_jti();
     let claims = mcpn_auth::Claims {
         cid,
         client,
         scopes,
         nbf: now,
         exp: now + ttl,
-        jti: None,
+        jti: Some(jti.clone()),
+        aud,
     };
-    println!("{}", mcpn_auth::sign_token(&claims, &sk));
-    0
+    (mcpn_auth::sign_token(&claims, sk), jti)
+}
+
+const REVOKE_HELP: &str = "mcpn revoke - revoke a token by id
+usage: mcpn revoke --file REVOKED_FILE JTI_OR_TOKEN
+
+Appends the token's id to the revocation file named by `revoked_jtis_file` in
+the server's config. A running server picks it up within a couple of seconds;
+no restart. JTI_OR_TOKEN is either the `jti` printed by `mcpn mint` or the
+token itself. Tokens minted before `jti` existed carry none and cannot be
+revoked individually: rotate the issuer key instead.";
+
+/// The `jti` of a token (Ed25519 `payload.sig` or JWT `h.payload.sig`),
+/// read without verifying it: this is the operator's own token.
+fn jti_of_token(token: &str) -> Result<String, String> {
+    let parts: Vec<&str> = token.split('.').collect();
+    let payload = match parts.len() {
+        2 => parts[0],
+        3 => parts[1],
+        _ => return Err("not a token".to_string()),
+    };
+    let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|_| "not a token".to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "not a token".to_string())?;
+    v.get("jti")
+        .and_then(|j| j.as_str())
+        .filter(|j| !j.is_empty())
+        .map(|j| j.to_string())
+        .ok_or_else(|| "this token carries no jti, so it cannot be revoked individually".to_string())
+}
+
+/// Append `arg` (a jti, or a token to take the jti from) to `file`.
+fn revoke(file: &str, arg: &str) -> Result<String, String> {
+    let jti = if arg.contains('.') { jti_of_token(arg)? } else { arg.trim().to_string() };
+    if jti.is_empty() || jti.chars().any(|c| c.is_whitespace() || c == '#') {
+        return Err(format!("{:?} is not a usable token id", jti));
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .map_err(|e| format!("cannot open {}: {}", file, e))?;
+    writeln!(f, "{}", jti).map_err(|e| format!("cannot write {}: {}", file, e))?;
+    Ok(jti)
+}
+
+fn cmd_revoke(args: &[String]) -> i32 {
+    if args.is_empty() || flag(args, "--help") || flag(args, "-h") {
+        println!("{}", REVOKE_HELP);
+        return if args.is_empty() { 1 } else { 0 };
+    }
+    let Some(file) = opt(args, "--file") else {
+        eprintln!("error: missing --file REVOKED_FILE\n{}", REVOKE_HELP);
+        return 1;
+    };
+    let mut positional = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+        } else if a == "--file" {
+            skip = true;
+        } else if !a.starts_with("--") {
+            positional.push(a);
+        }
+    }
+    let [target] = positional.as_slice() else {
+        eprintln!("error: give exactly one jti or token\n{}", REVOKE_HELP);
+        return 1;
+    };
+    match revoke(&file, target) {
+        Ok(jti) => {
+            println!("revoked {}", jti);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
 }
 
 // --- config validation (mirrors mcpn-proxy / mcpn-core file formats) ---
@@ -365,11 +489,13 @@ fn validate(kind: &str, v: &toml::Value) -> (Vec<ConfigError>, Vec<String>) {
         "pool_max_idle_per_host", "pool_idle_timeout_secs", "tcp_keepalive_secs",
         "request_timeout_secs", "connect_timeout_secs", "issuer_key", "policy_version",
         "resource_metadata_url", "stream_idle_timeout_secs", "stream_max_secs",
-        "max_stream_bytes", "allowed_origins", "allowed_paths",
+        "max_stream_bytes", "allowed_origins", "allowed_paths", "receipts_dir",
+        "revoked_jtis_file", "allowed_hosts",
     ];
     let known_core = [
         "listen", "scope", "rate", "burst", "audit_log", "pubkey", "jwks_url", "jwt_issuer",
         "jwt_audience", "tls_cert", "tls_key", "tool_scopes", "resource_metadata_url",
+        "revoked_jtis_file",
     ];
     let known = if kind == "proxy" { &known_proxy[..] } else { &known_core[..] };
     for k in t.keys() {
@@ -752,6 +878,79 @@ fn cmd_audit_verify(args: &[String]) -> i32 {
     0
 }
 
+// --- receipts-verify ---
+
+fn cmd_receipts_verify(args: &[String]) -> i32 {
+    if args.is_empty() || flag(args, "--help") || flag(args, "-h") {
+        println!("{}", RECEIPTS_VERIFY_HELP);
+        return if args.is_empty() { 1 } else { 0 };
+    }
+    let Some(pub_path) = opt(args, "--pub") else {
+        eprintln!("error: missing --pub KEY\n{}", RECEIPTS_VERIFY_HELP);
+        return 1;
+    };
+    let vk = match std::fs::read_to_string(&pub_path)
+        .map_err(|e| format!("cannot read {}: {}", pub_path, e))
+        .and_then(|t| mcpn_auth::parse_verifying_key(&t).map_err(|e| format!("bad key {}: {}", pub_path, e)))
+    {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    // Positional files: everything that is neither a flag nor the value of --pub.
+    let mut files: Vec<&String> = Vec::new();
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+        } else if a == "--pub" {
+            skip_next = true;
+        } else if !a.starts_with("--") {
+            files.push(a);
+        }
+    }
+    if files.is_empty() {
+        eprintln!("error: no receipt files given\n{}", RECEIPTS_VERIFY_HELP);
+        return 1;
+    }
+    let mut prev: Option<String> = if flag(args, "--genesis") { Some("GENESIS".to_string()) } else { None };
+    let mut total = 0usize;
+    let mut last_root = None;
+    for f in files {
+        let text = match std::fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read {}: {}", f, e);
+                return 1;
+            }
+        };
+        match mcpn_runtime::receipt::verify_receipt_chain(&text, &vk, prev.as_deref()) {
+            Ok(s) => {
+                total += s.receipts;
+                if s.head.is_some() {
+                    prev = s.head;
+                }
+                if s.merkle_root.is_some() {
+                    last_root = s.merkle_root;
+                }
+            }
+            Err(e) => {
+                println!("FAIL: {}: {}", f, e);
+                return 2;
+            }
+        }
+    }
+    println!(
+        "ok: {} receipts, head {}, merkle root {}",
+        total,
+        prev.as_deref().unwrap_or("-"),
+        last_root.as_deref().unwrap_or("-")
+    );
+    0
+}
+
 // --- serve / proxy: validate then spawn the sibling binary ---
 
 fn sibling_bin(env_key: &str, name: &str) -> std::path::PathBuf {
@@ -843,6 +1042,8 @@ fn main() {
         "config-check" => cmd_config_check(&rest),
         "doctor" => cmd_doctor(&rest),
         "audit-verify" => cmd_audit_verify(&rest),
+        "receipts-verify" => cmd_receipts_verify(&rest),
+        "revoke" => cmd_revoke(&rest),
         "serve" => cmd_spawn(&rest, "core", "MCPN_CORE_BIN", "mcpn-core"),
         "proxy" => cmd_spawn(&rest, "proxy", "MCPN_PROXY_BIN", "mcpn-proxy"),
         "--help" | "-h" | "help" => {
@@ -907,6 +1108,102 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn minted_tokens_carry_a_unique_jti_and_the_audience() {
+        let sk = mcpn_auth::SigningKey::from_bytes(&[5u8; 32]);
+        let vk = sk.verifying_key();
+        let (t1, j1) = mint_token(&sk, "alice".into(), None, vec!["s".into()], 60.0, Some("mcpn-prod".into()));
+        let (_, j2) = mint_token(&sk, "alice".into(), None, vec!["s".into()], 60.0, None);
+        assert_ne!(j1, j2);
+        assert_eq!(j1.len(), 32);
+        let claims = mcpn_auth::verify_token(&t1, &vk, now_secs(), 0.0).expect("verifies");
+        assert_eq!(claims.jti.as_deref(), Some(j1.as_str()));
+        assert_eq!(claims.aud.as_deref(), Some("mcpn-prod"));
+        assert_eq!(jti_of_token(&t1).unwrap(), j1);
+    }
+
+    #[test]
+    fn revoke_appends_a_jti_taken_from_an_id_or_a_token() {
+        let dir = scratch_dir("revoke");
+        let file = dir.join("revoked.txt");
+        let f = file.to_str().unwrap();
+        let sk = mcpn_auth::SigningKey::from_bytes(&[5u8; 32]);
+        let (token, jti) = mint_token(&sk, "alice".into(), None, vec![], 60.0, None);
+
+        assert_eq!(revoke(f, &token).unwrap(), jti, "from the token itself");
+        assert_eq!(revoke(f, "abc123").unwrap(), "abc123", "from a bare id");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{}\nabc123\n", jti));
+        // Nothing usable.
+        assert!(revoke(f, "").is_err());
+        assert!(revoke(f, "has space").is_err());
+        assert!(revoke(f, "a#b").is_err());
+        assert!(revoke(f, "not.a.token").is_err());
+        // A token with no jti cannot be revoked individually.
+        let no_jti = mcpn_auth::sign_token(
+            &mcpn_auth::Claims { cid: "x".into(), client: None, scopes: vec![], nbf: 0.0, exp: 1.0, jti: None, aud: None },
+            &sk,
+        );
+        assert!(revoke(f, &no_jti).unwrap_err().contains("no jti"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `receipts-verify` accepts a chain a ledger would write and rejects a
+    /// tampered or truncated one.
+    #[test]
+    fn receipts_verify_checks_a_stored_chain() {
+        use mcpn_runtime::receipt::{receipt_json, sign_receipt, ReceiptFields};
+        let sk = mcpn_auth::SigningKey::from_bytes(&[3u8; 32]);
+        let dir = scratch_dir("receipts");
+        let mut prev = "GENESIS".to_string();
+        let mut lines = Vec::new();
+        for decision in ["allow", "deny_scope", "allow"] {
+            let r = sign_receipt(
+                &sk,
+                ReceiptFields {
+                    ts_ms: 1_700_000_000_000,
+                    cid: "alice".into(),
+                    tool: "echo".into(),
+                    args_hash: "sha256:aa".into(),
+                    result_hash: "sha256:bb".into(),
+                    decision: decision.into(),
+                    policy_version: "1".into(),
+                    prev_hash: prev.clone(),
+                    ..Default::default()
+                },
+            );
+            prev = r.hash.clone();
+            lines.push(receipt_json(&r).to_string());
+        }
+        let pubfile = dir.join("issuer_pub.txt");
+        std::fs::write(&pubfile, URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes())).unwrap();
+        let chain = dir.join("alice.jsonl");
+        std::fs::write(&chain, lines.join("\n") + "\n").unwrap();
+        let a = |extra: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = vec!["--pub".into(), pubfile.to_str().unwrap().into()];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+
+        assert_eq!(cmd_receipts_verify(&a(&["--genesis", chain.to_str().unwrap()])), 0);
+
+        let forged = dir.join("forged.jsonl");
+        std::fs::write(&forged, (lines.join("\n") + "\n").replacen("deny_scope", "allow", 1)).unwrap();
+        assert_eq!(cmd_receipts_verify(&a(&[forged.to_str().unwrap()])), 2);
+
+        let truncated = dir.join("truncated.jsonl");
+        std::fs::write(&truncated, lines[1..].join("\n") + "\n").unwrap();
+        assert_eq!(cmd_receipts_verify(&a(&["--genesis", truncated.to_str().unwrap()])), 2, "head cut off");
+        assert_eq!(cmd_receipts_verify(&a(&[truncated.to_str().unwrap()])), 0, "a suffix verifies on its own");
+
+        // Wrong key, missing --pub, no files.
+        let other = dir.join("other_pub.txt");
+        std::fs::write(&other, URL_SAFE_NO_PAD.encode(mcpn_auth::SigningKey::from_bytes(&[4u8; 32]).verifying_key().to_bytes())).unwrap();
+        assert_eq!(cmd_receipts_verify(&["--pub".into(), other.to_str().unwrap().into(), chain.to_str().unwrap().into()]), 2);
+        assert_eq!(cmd_receipts_verify(&[chain.to_str().unwrap().into()]), 1);
+        assert_eq!(cmd_receipts_verify(&a(&[])), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

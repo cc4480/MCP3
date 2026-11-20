@@ -18,7 +18,11 @@ pubkey = "issuer_pub.pem"
 # jwt_issuer = "https://idp.example.com"
 # jwt_audience = "mcpn"
 
-# Mint a token with: mcpn mint --key issuer.key --cid demo --ttl 3600
+# Mint a token with: mcpn mint --key issuer.key --cid demo --ttl 3600 --aud mcpn-core
+# jwt_audience = "mcpn-core"   # with a local pubkey: only tokens minted with this
+#                              # --aud are accepted (a warning is printed if unset)
+# Revoke a token while the server runs: `mcpn revoke --file revoked.txt <jti|token>`
+# revoked_jtis_file = "revoked.txt"
 
 # --- per-tool scopes: proxy feature, ignored by mcpn-core ---
 # mcpn-core enforces the single `scope` above for every tool. For

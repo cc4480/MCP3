@@ -339,7 +339,13 @@ pub fn verify_session(seal: &Value) -> ReceiptResult<usize> {
             .get("prev_hash")
             .and_then(|x| x.as_str())
             .ok_or_else(|| ReceiptError::Shape("missing prev_hash".into()))?;
-        if got_prev != prev {
+        // The first receipt starts the chain: `GENESIS`, or `GENESIS:epoch-N`
+        // when an in-memory ledger rolled over (see the proxy's ledger). Every
+        // later receipt must chain from the one before it. Before this accepted
+        // the epoch marker, a sealed session that had ever rolled over could
+        // never verify.
+        let starts_chain = i == 0 && (got_prev == "GENESIS" || got_prev.starts_with("GENESIS:epoch-"));
+        if got_prev != prev && !starts_chain {
             return Err(ReceiptError::ChainBroken(i));
         }
         let h = r
@@ -367,6 +373,71 @@ pub fn verify_session(seal: &Value) -> ReceiptResult<usize> {
     let vk2 = parse_key(vk.as_bytes())?;
     vk2.verify(&d, &Signature::from_bytes(&sig_arr)).map_err(|_| ReceiptError::BadSignature)?;
     Ok(receipts.len())
+}
+
+/// Result of [`verify_receipt_chain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptChainSummary {
+    pub receipts: usize,
+    /// `prev_hash` of the first receipt (`GENESIS` for a chain verified from its start).
+    pub first_prev: Option<String>,
+    /// `hash` of the last receipt: the `expect_prev` for the next file.
+    pub head: Option<String>,
+    /// Merkle root over every receipt hash, as a seal would carry it.
+    pub merkle_root: Option<String>,
+}
+
+/// Verify a persisted receipt chain: one receipt JSON object per line, as a
+/// durable ledger writes them. Each receipt must verify (hash and signature
+/// under `vk`) and chain from the one before it. When `expect_prev` is given
+/// the first receipt must chain from it (`Some("GENESIS")` demands a chain
+/// verified from its very start); otherwise its `prev_hash` is accepted and
+/// reported. Errors name the offending line.
+pub fn verify_receipt_chain(
+    text: &str,
+    vk: &AuthVerifyingKey,
+    expect_prev: Option<&str>,
+) -> Result<ReceiptChainSummary, String> {
+    let mut prev: Option<String> = expect_prev.map(|s| s.to_string());
+    let mut first_prev = None;
+    let mut hashes: Vec<String> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let n = i + 1;
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("line {}: not JSON: {}", n, e))?;
+        let fields = verify_receipt(&v, vk).map_err(|e| format!("line {}: {}", n, e))?;
+        let got_prev = fields
+            .get("prev_hash")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("line {}: missing prev_hash", n))?
+            .to_string();
+        if let Some(expected) = &prev {
+            if &got_prev != expected {
+                return Err(format!(
+                    "line {}: chain broken (prev_hash {} does not match previous hash {})",
+                    n, got_prev, expected
+                ));
+            }
+        }
+        if first_prev.is_none() {
+            first_prev = Some(got_prev);
+        }
+        let hash = v
+            .get("hash")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("line {}: missing hash", n))?
+            .to_string();
+        prev = Some(hash.clone());
+        hashes.push(hash);
+    }
+    let merkle_root = if hashes.is_empty() {
+        None
+    } else {
+        Some(merkle_root(&hashes).map_err(|e| e.to_string())?)
+    };
+    Ok(ReceiptChainSummary { receipts: hashes.len(), first_prev, head: prev, merkle_root })
 }
 
 /// One pinned tool entry.

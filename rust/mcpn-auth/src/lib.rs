@@ -35,6 +35,22 @@ pub struct Claims {
     /// means "no revocation identity": denylist checks skip such tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
+    /// Who the token was minted for (RFC 7519 `aud`). A server that sets an
+    /// audience accepts only tokens minted for it, so a token issued for one
+    /// server is useless against another that trusts the same issuer key.
+    /// `None` on tokens minted without `--aud` and on JWTs (the JWT verifier
+    /// checks `aud` itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
+}
+
+/// A fresh random token id: 128 bits from the OS RNG, lowercase hex. Minted
+/// into every token so it can be revoked later.
+pub fn random_jti() -> String {
+    use rand_core::RngCore;
+    let mut bytes = [0u8; 16];
+    rand_core::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -124,6 +140,7 @@ mod tests {
             nbf: 1000.0,
             exp: 2000.0,
             jti: None,
+            aud: None,
         };
         let tok = sign_token(&claims, &sk);
         let got = verify_token(&tok, &vk, 1500.0, 0.0).unwrap();
@@ -142,6 +159,7 @@ mod tests {
             nbf: 1000.0,
             exp: 2000.0,
             jti: None,
+            aud: None,
         };
         let tok = sign_token(&claims, &sk);
         assert!(verify_token(&format!("{}x", tok), &vk, 1500.0, 0.0).is_err());

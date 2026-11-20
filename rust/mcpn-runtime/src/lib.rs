@@ -17,8 +17,8 @@ pub use metrics::Metrics;
 pub use audit::{verify_chain, ChainSummary, AUDIT_MAX_BYTES, AUDIT_QUEUE_CAP};
 pub use timefmt::rfc3339_utc;
 pub use ops::{
-    now_secs, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED, EVENT_DENY_METHOD,
-    EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_RATE, EVENT_DENY_SCOPE, EVENT_DENY_SESSION,
+    now_secs, Ops, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_HOST, EVENT_DENY_MALFORMED,
+    EVENT_DENY_METHOD, EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_RATE, EVENT_DENY_SCOPE, EVENT_DENY_SESSION,
     EVENT_DENY_UNAUTHORIZED, EVENT_UPSTREAM_ERROR,
 };
 pub use ratelimit::{RateLimiter, RATE_LIMITER_MAX_ENTRIES};
@@ -39,8 +39,38 @@ pub async fn authorize(
 ) -> Result<Claims, (u16, &'static str)> {
     match authorize_inner(auth, ops, scope, token, method, path, latency_ms, None).await {
         Ok(c) => Ok(c),
-        Err((status, ev, _)) => Err((status, ev)),
+        Err(d) => Err((d.status, d.event)),
     }
+}
+
+/// Why a request was refused by the auth pipeline.
+#[derive(Debug, Clone)]
+pub struct Denial {
+    pub status: u16,
+    /// One of the `EVENT_DENY_*` names.
+    pub event: &'static str,
+    /// Seconds to wait, for a 429; 0 otherwise.
+    pub retry_after: u64,
+    /// The caller, when the token was verified before the denial (scope and
+    /// rate denials). `None` for a request that failed authentication: there
+    /// is no verified identity to attribute it to.
+    pub cid: Option<String>,
+}
+
+/// The full pipeline, returning a [`Denial`] that says who was denied. Servers
+/// that keep per-caller receipts use this so a verified caller's denials land
+/// on that caller's chain and only unauthenticated ones go to the shared one.
+pub async fn authorize_detailed(
+    auth: &AuthState,
+    ops: &Ops,
+    scope: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    latency_ms: u64,
+    tool: Option<&str>,
+) -> Result<Claims, Denial> {
+    authorize_inner(auth, ops, scope, token, method, path, latency_ms, tool).await
 }
 
 /// Same pipeline as [`authorize`], but a 429 also carries `Retry-After`
@@ -55,7 +85,9 @@ pub async fn authorize_with_retry_after(
     path: &str,
     latency_ms: u64,
 ) -> Result<Claims, (u16, &'static str, u64)> {
-    authorize_inner(auth, ops, scope, token, method, path, latency_ms, None).await
+    authorize_inner(auth, ops, scope, token, method, path, latency_ms, None)
+        .await
+        .map_err(|d| (d.status, d.event, d.retry_after))
 }
 
 /// [`authorize_with_retry_after`] plus the tool name for `tools/call`
@@ -72,7 +104,9 @@ pub async fn authorize_with_retry_after_tool(
     latency_ms: u64,
     tool: Option<&str>,
 ) -> Result<Claims, (u16, &'static str, u64)> {
-    authorize_inner(auth, ops, scope, token, method, path, latency_ms, tool).await
+    authorize_inner(auth, ops, scope, token, method, path, latency_ms, tool)
+        .await
+        .map_err(|d| (d.status, d.event, d.retry_after))
 }
 async fn authorize_inner(
     auth: &AuthState,
@@ -83,12 +117,12 @@ async fn authorize_inner(
     path: &str,
     latency_ms: u64,
     tool: Option<&str>,
-) -> Result<Claims, (u16, &'static str, u64)> {
+) -> Result<Claims, Denial> {
     let claims = match auth.verify(token).await {
         Some(c) => c,
         None => {
             ops.audit_with_tool(EVENT_DENY_UNAUTHORIZED, None, method, path, 401, latency_ms, tool);
-            return Err((401, EVENT_DENY_UNAUTHORIZED, 0));
+            return Err(Denial { status: 401, event: EVENT_DENY_UNAUTHORIZED, retry_after: 0, cid: None });
         }
     };
 
@@ -102,7 +136,12 @@ async fn authorize_inner(
             latency_ms,
             tool,
         );
-        return Err((403, EVENT_DENY_SCOPE, 0));
+        return Err(Denial {
+            status: 403,
+            event: EVENT_DENY_SCOPE,
+            retry_after: 0,
+            cid: Some(claims.cid.clone()),
+        });
     }
 
     // Rate limits apply per (caller, scope): the same caller invoking two
@@ -120,7 +159,12 @@ async fn authorize_inner(
             tool,
         );
         let retry = ops.limiter.retry_after_secs(&bucket, now_secs()).max(1);
-        return Err((429, EVENT_DENY_RATE, retry));
+        return Err(Denial {
+            status: 429,
+            event: EVENT_DENY_RATE,
+            retry_after: retry,
+            cid: Some(claims.cid.clone()),
+        });
     }
 
     Ok(claims)

@@ -8,12 +8,22 @@ import time
 import urllib.request
 import urllib.error
 
-BASE = r"C:\tmp\mcp3"
-FX = os.path.join(BASE, "fixtures")
-PROXY = os.path.join(BASE, "rust", "target", "debug", "mcpn-proxy.exe")
-CORE = os.path.join(BASE, "rust", "target", "debug", "mcpn-core.exe")
-CREATION_NEW_PROCESS_GROUP = 0x00000200
+import tempfile
 
+# Runs from any checkout: paths come from this file's location, binaries from
+# MCPN_TARGET_DIR (default rust/target/debug), and the fixtures (issuer keys,
+# tokens) are generated fresh into a scratch directory each run.
+BASE = os.path.dirname(os.path.abspath(__file__))
+TARGET = os.environ.get("MCPN_TARGET_DIR", os.path.join(BASE, "rust", "target", "debug"))
+EXE = ".exe" if os.name == "nt" else ""
+PROXY = os.path.join(TARGET, "mcpn-proxy" + EXE)
+CORE = os.path.join(TARGET, "mcpn-core" + EXE)
+CREATION_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
+
+FX = tempfile.mkdtemp(prefix="mcp3-live-")
+FXP = FX.replace("\\", "/")  # for TOML strings
+subprocess.run([sys.executable, os.path.join(BASE, "make_fixtures.py"), FX], check=True,
+               capture_output=True)
 tok = json.load(open(os.path.join(FX, "tokens.json")))
 
 # Re-mint fresh tokens every run: fixtures expire (5-min TTL), so mint here
@@ -48,14 +58,16 @@ with open(os.path.join(FX, "issuer.seed"), "wb") as _f:
 open(os.path.join(FX, "proxy.toml"), "w").write(
     'listen = "127.0.0.1:18090"\n'
     'upstream = "http://127.0.0.1:18081"\n'
-    'pubkey = "C:/tmp/mcp3/fixtures/issuer_pub.pem"\n'
-    'audit_log = "C:/tmp/mcp3/fixtures/proxy-audit.log"\n'
+    f'pubkey = "{FXP}/issuer_pub.pem"\n'
+    f'audit_log = "{FXP}/proxy-audit.log"\n'
     'allowed_upstream_hosts = ["127.0.0.1"]\n'
-    'issuer_key = "C:/tmp/mcp3/fixtures/issuer.seed"\n'
+    'allowed_paths = ["/mcp"]\n'
+    f'issuer_key = "{FXP}/issuer.seed"\n'
+    f'receipts_dir = "{FXP}/receipts"\n'
     '[tool_scopes]\nadmin = "mcp:admin"\n')
 open(os.path.join(FX, "core.toml"), "w").write(
     'listen = "127.0.0.1:18080"\n'
-    'pubkey = "C:/tmp/mcp3/fixtures/issuer_pub.pem"\n')
+    f'pubkey = "{FXP}/issuer_pub.pem"\n')
 
 UPSTREAM_PY = os.path.join(FX, "upstream_dummy.py")
 open(UPSTREAM_PY, "w").write(
@@ -182,12 +194,25 @@ try:
         v = subprocess.run([sys.executable, os.path.join(BASE, "verify_mcp3.py"),
                             "verify", seal_path, pub_b64u],
                            capture_output=True, text=True, timeout=60)
-        # live-tester's chain: allow(admin) + allow(echo). Denials land in
-        # the "unknown" chain by design (chains are keyed by verified cid;
-        # failed auth has no verified identity — the audit log keeps the cid
-        # for those where verification succeeded).
-        check("live receipts verify offline", v.returncode == 0 and "2 receipts" in v.stdout,
+        # live-tester's chain: deny_scope (invoke token asked for admin) +
+        # allow(admin) + allow(echo). A verified caller's denials are on
+        # their own chain; only failed authentication goes to "unknown".
+        check("live receipts verify offline", v.returncode == 0 and "3 receipts" in v.stdout,
               (v.stdout + v.stderr)[:200])
+        # The same chain is stored durably: verify the file with the Rust CLI.
+        mcpn = os.path.join(TARGET, "mcpn" + EXE)
+        rdir = os.path.join(FX, "receipts")
+        files = [os.path.join(rdir, f) for f in os.listdir(rdir) if f.endswith(".jsonl")] if os.path.isdir(rdir) else []
+        stored = [f for f in files if "live-tester" in open(f, encoding="utf-8").read()]
+        pubfile = os.path.join(FX, "issuer.pub.b64")
+        open(pubfile, "w").write(pub_b64u)
+        if os.path.exists(mcpn) and stored:
+            r = subprocess.run([mcpn, "receipts-verify", "--pub", pubfile, "--genesis", stored[0]],
+                               capture_output=True, text=True, timeout=60)
+            check("stored receipt chain verifies (mcpn receipts-verify)",
+                  r.returncode == 0 and "ok: 3 receipts" in r.stdout, (r.stdout + r.stderr)[:200])
+        else:
+            check("stored receipt chain exists", bool(stored), f"files={files}")
 
     s, _ = req("GET", "http://127.0.0.1:18080/healthz")
     check("core healthz via TOML config", s == 200, f"got {s}")
@@ -202,7 +227,10 @@ try:
     # Windows reports rc=0xC000013A for break-delivered exits even when the
     # tokio ctrl_c handler fires; the observed behavior is prompt exit.
     proxy_proc = procs[1]
-    os.kill(proxy_proc.pid, signal.CTRL_BREAK_EVENT)
+    if os.name == "nt":
+        os.kill(proxy_proc.pid, signal.CTRL_BREAK_EVENT)
+    else:
+        proxy_proc.send_signal(signal.SIGINT)
     try:
         proxy_proc.wait(timeout=10)
         check("proxy exits on break signal", True, f"rc={proxy_proc.returncode}")

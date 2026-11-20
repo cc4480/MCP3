@@ -28,6 +28,9 @@ pub const EVENT_DENY_MALFORMED: &str = "deny_malformed";
 /// `Origin` header present but not in `allowed_origins` (MCP spec: servers
 /// MUST validate it, to stop DNS-rebinding and cross-site requests).
 pub const EVENT_DENY_ORIGIN: &str = "deny_origin";
+/// `Host` header not in `allowed_hosts` (the other half of DNS-rebinding
+/// protection: a rebound request still carries the attacker's hostname).
+pub const EVENT_DENY_HOST: &str = "deny_host";
 /// Request path not in `allowed_paths`.
 pub const EVENT_DENY_PATH: &str = "deny_path";
 /// HTTP method other than GET, POST or DELETE.

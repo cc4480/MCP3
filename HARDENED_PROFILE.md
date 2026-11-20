@@ -47,8 +47,8 @@ Rules:
   of the args / result payload. Result hashes cover what was returned to the
   caller, so a receipt proves *what the agent saw*.
 - `decision` is one of `allow | deny_unauthorized | deny_scope | deny_rate |
-  deny_headers | deny_batch | deny_malformed | deny_origin | deny_path |
-  deny_method | deny_session | deny_budget | deny_pinned | upstream_error |
+  deny_headers | deny_batch | deny_malformed | deny_origin | deny_host |
+  deny_path | deny_method | deny_session | deny_budget | deny_pinned | upstream_error |
   client_aborted`. `client_aborted` is a streamed (SSE) response whose caller
   disconnected before it ended; its `result_hash` covers only the bytes that
   were delivered. For a streamed response `result_hash` is the SHA-256 of the
@@ -173,7 +173,18 @@ seals with Merkle root, signed `mcp3.lock` files, `diff_lock` drift detection,
 and a dependency-free Python verifier (only `cryptography`). Cross-language
 proof: Rust signs the fixture, Python verifies it; tamper/reorder/drift cases
 all rejected.
-Still open: wiring receipts into the live proxy hot path (emit per tool call,
-seal at session close), `mcpn lock` / `mcpn lock --check` CLI commands,
-`act`/`may_act` delegation claims, cost fields on `ToolPolicy`, and the
-TypeScript verifier.
+Also shipped, in the proxy: a signed receipt per `tools/call` on the hot path,
+chained per *verified* caller (a verified caller's scope, rate and session
+denials are on their own chain); durable storage (`receipts_dir`) that survives
+restarts, repairs a torn last line and never truncates, with offline
+verification (`mcpn receipts-verify`) and on-demand sealed sessions (`/seal`);
+a hash-chained audit log that survives restarts and rotation (`mcpn
+audit-verify`); per-tool scopes on strictly parsed requests; token audience,
+`jti` and a live revocation list (`mcpn revoke`).
+
+Still open: manifest pinning wired into the proxy (`lock_body` / `diff_lock`
+exist and are tested, but there is no `mcpn lock` command and `tools/list` is
+not checked against a lock), cost budgets on `ToolPolicy`, `act` / `may_act`
+delegation claims (L3), and the TypeScript verifier. Receipts are sealed on
+demand rather than at session close, and `verify_mcp3.py` verifies sessions
+(`/seal` output), not stored JSONL chains.

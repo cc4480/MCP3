@@ -20,9 +20,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use mcpn_runtime::{
-    authorize_with_retry_after, authorize_with_retry_after_tool, classify_body, AuthState, BodyKind,
+    authorize_detailed, authorize_with_retry_after, authorize_with_retry_after_tool, classify_body,
+    AuthState, BodyKind,
     Metrics, Ops, ToolPolicy, EVENT_ALLOW, EVENT_DENY_HEADERS, EVENT_DENY_MALFORMED,
-    EVENT_DENY_METHOD, EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_SESSION,
+    EVENT_DENY_HOST, EVENT_DENY_METHOD, EVENT_DENY_ORIGIN, EVENT_DENY_PATH, EVENT_DENY_SESSION,
     EVENT_UPSTREAM_ERROR,
 };
 
@@ -49,7 +50,12 @@ struct Config {
     audit_log: Option<String>,
     jwks_url: Option<String>,
     jwt_issuer: Option<String>,
+    /// The audience tokens must have been minted for. Checked for JWTs (`aud`)
+    /// and for local tokens (`mcpn mint --aud`).
     jwt_audience: Option<String>,
+    /// File of revoked token ids (one per line), appended to by `mcpn revoke`
+    /// and re-read while the server runs.
+    revoked_jtis_file: Option<String>,
     /// RFC 9728 protected-resource metadata URL, advertised in the
     /// `WWW-Authenticate` challenge on 401/403. The document itself is hosted
     /// elsewhere; the proxy does not serve it.
@@ -62,6 +68,13 @@ struct Config {
     /// unaffected. Default: empty, i.e. no browser origin is accepted.
     #[serde(default)]
     allowed_origins: Vec<String>,
+    /// `Host` values the proxy answers to, e.g. `["mcp.example.com"]` or
+    /// `["127.0.0.1:8090"]` (port included when the client sends one). Another
+    /// Host gets 421. A DNS-rebinding page reaches the proxy under the
+    /// attacker's hostname, so this stops it even when it sends no `Origin`.
+    /// Default: empty, which accepts any Host.
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
     /// Exact request paths to forward (query string ignored), e.g.
     /// `["/mcp"]`. Anything else gets 404. Default: empty, which forwards
     /// every path (a warning is printed).
@@ -89,6 +102,10 @@ struct Config {
     /// Ed25519 issuer signing key for receipts: raw 32-byte seed, base64url
     /// seed, or PKCS8 PEM (`mcpn keygen` output). Absent = verify-only mode.
     issuer_key: Option<String>,
+    /// Directory for durable receipts: one append-only JSONL chain per caller,
+    /// kept across restarts. Without it receipts live in memory only and are
+    /// lost on restart. Requires `issuer_key`.
+    receipts_dir: Option<String>,
     /// Stamped on every receipt; bump when policy changes. Default: crate version.
     policy_version: Option<String>,
     // --- Client tuning (reqwest pool/timeouts) ---
@@ -129,6 +146,7 @@ struct AppState {
     /// Cap on the bytes of one SSE response.
     max_stream_bytes: usize,
     allowed_origins: Vec<String>,
+    allowed_hosts: Vec<String>,
     allowed_paths: Vec<String>,
     /// Which caller owns which `Mcp-Session-Id`.
     sessions: sessions::SessionTable,
@@ -407,7 +425,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--jwks-url",
     "--jwt-issuer",
     "--jwt-audience",
+    "--revoked-jtis-file",
     "--issuer-key",
+    "--receipts-dir",
     "--policy-version",
     "--resource-metadata-url",
 ];
@@ -429,8 +449,10 @@ const KNOWN_KEYS: &[&str] = &[
     "jwks_url",
     "jwt_issuer",
     "jwt_audience",
+    "revoked_jtis_file",
     "resource_metadata_url",
     "allowed_origins",
+    "allowed_hosts",
     "allowed_paths",
     "allowed_upstream_hosts",
     "allow_private_upstream",
@@ -438,6 +460,7 @@ const KNOWN_KEYS: &[&str] = &[
     "allowed_response_content_types",
     "max_upstream_bytes",
     "issuer_key",
+    "receipts_dir",
     "policy_version",
     "pool_max_idle_per_host",
     "pool_idle_timeout_secs",
@@ -549,13 +572,17 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    // A proxy that cannot write its audit trail should not be taking traffic.
-    if !st.ops.audit_healthy() {
-        let body = serde_json::json!({
-            "status": "degraded",
-            "reason": "audit log is not accepting writes",
-        })
-        .to_string();
+    // A proxy that cannot write its audit trail or its receipts should not be
+    // taking traffic.
+    let degraded = if !st.ops.audit_healthy() {
+        Some("audit log is not accepting writes")
+    } else if !st.ledger.healthy() {
+        Some("receipts are not being stored")
+    } else {
+        None
+    };
+    if let Some(reason) = degraded {
+        let body = serde_json::json!({"status": "degraded", "reason": reason}).to_string();
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, "application/json")], body);
     }
     let body = serde_json::json!({"status": "ready", "upstream": &st.upstream}).to_string();
@@ -629,6 +656,7 @@ async fn main() {
     let audit_log = arg(&args, "--audit-log").or(cfg.audit_log).map(PathBuf::from);
     let max_upstream_bytes = cfg.max_upstream_bytes.unwrap_or(4 * 1024 * 1024);
     let allowed_origins = cfg.allowed_origins;
+    let allowed_hosts = cfg.allowed_hosts;
     let allowed_paths = cfg.allowed_paths;
     if allowed_paths.is_empty() {
         eprintln!("mcpn-proxy: warning: allowed_paths is empty, so every path on the upstream is reachable with the default scope; set allowed_paths = [\"/mcp\"] (your MCP endpoint)");
@@ -661,6 +689,7 @@ async fn main() {
     check_auth_sources(&jwks_url, &pubkey_src).unwrap_or_else(|e| config_exit(&e));
     let jwt_issuer = arg(&args, "--jwt-issuer").or(cfg.jwt_issuer);
     let jwt_audience = arg(&args, "--jwt-audience").or(cfg.jwt_audience);
+    let revoked_jtis_file = arg(&args, "--revoked-jtis-file").or(cfg.revoked_jtis_file);
     if jwks_url.is_some() {
         if jwt_issuer.is_none() {
             eprintln!("mcpn-proxy: warning: jwks_url without jwt_issuer: tokens from any issuer that signs with a listed key are accepted");
@@ -684,10 +713,19 @@ async fn main() {
             eprintln!("cannot read pubkey {}: {}", pubkey, e);
             std::process::exit(2);
         });
-        AuthState::from_pem(&pem).unwrap_or_else(|e| {
-            eprintln!("bad pubkey: {}", e);
-            std::process::exit(2);
-        })
+        if jwt_audience.is_none() {
+            eprintln!("mcpn-proxy: warning: pubkey without jwt_audience: a token minted for any other server that trusts this issuer key is accepted; mint with `--aud` and set jwt_audience");
+        }
+        AuthState::from_pem(&pem)
+            .unwrap_or_else(|e| {
+                eprintln!("bad pubkey: {}", e);
+                std::process::exit(2);
+            })
+            .with_audience(jwt_audience)
+    };
+    let auth = match revoked_jtis_file {
+        Some(p) => auth.with_revocation_file(PathBuf::from(p)),
+        None => auth,
     };
 
     let policy = ToolPolicy::new(scope.clone()).with_tools(cfg.tool_scopes);
@@ -697,11 +735,23 @@ async fn main() {
     let policy_version = arg(&args, "--policy-version")
         .or(cfg.policy_version)
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let receipts_dir = arg(&args, "--receipts-dir").or(cfg.receipts_dir).map(PathBuf::from);
     let ledger = match issuer_key_src {
         Some(ref src) => match mcpn_runtime::receipt::load_signing_key_file(src) {
             Ok(sk) => {
-                println!("receipts enabled (policy {})", policy_version);
-                ReceiptLedger::new(sk, policy_version)
+                let ledger = ReceiptLedger::new(sk, policy_version.clone());
+                match receipts_dir {
+                    Some(dir) => {
+                        let ledger = ledger.with_dir(dir.clone()).unwrap_or_else(|e| config_exit(&e));
+                        println!("receipts enabled, durable in {} (policy {})", dir.display(), policy_version);
+                        ledger
+                    }
+                    None => {
+                        eprintln!("mcpn-proxy: warning: receipts are kept in memory only and are lost on restart; set receipts_dir to keep them");
+                        println!("receipts enabled, in memory (policy {})", policy_version);
+                        ledger
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("bad issuer key: {}", e);
@@ -709,6 +759,9 @@ async fn main() {
             }
         },
         None => {
+            if receipts_dir.is_some() {
+                config_exit("receipts_dir is set but issuer_key is not: receipts need a signing key");
+            }
             eprintln!("receipts disabled: no issuer_key configured (verify-only mode)");
             ReceiptLedger::disabled()
         }
@@ -733,6 +786,7 @@ async fn main() {
         stream_max,
         max_stream_bytes,
         allowed_origins,
+        allowed_hosts,
         allowed_paths,
         sessions: sessions::SessionTable::default(),
     });
@@ -817,7 +871,12 @@ async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl In
         Ok(_) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-            format!("{}{}", st.metrics.render(), st.ops.render_audit_metrics()),
+            format!(
+                "{}{}{}",
+                st.metrics.render(),
+                st.ops.render_audit_metrics(),
+                st.ledger.render_metrics()
+            ),
         )
             .into_response(),
         Err((status, _, retry)) => {
@@ -843,13 +902,27 @@ async fn seal(State(st): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoR
         }
     };
     match st.ledger.seal_for(&claims.cid) {
-        Some(s) => (
+        Ok(s) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             mcpn_runtime::receipt::seal_json(&s).to_string(),
         )
             .into_response(),
-        None => (StatusCode::NOT_FOUND, "no receipts for this caller").into_response(),
+        Err(receipts::SealError::NoReceipts) => {
+            (StatusCode::NOT_FOUND, "no receipts for this caller").into_response()
+        }
+        Err(receipts::SealError::TooLong(n)) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "this caller has {} receipts, more than one /seal response carries ({}); verify the stored chain offline with `mcpn receipts-verify`",
+                n,
+                receipts::MAX_SEAL_RECEIPTS
+            ),
+        )
+            .into_response(),
+        Err(receipts::SealError::Unavailable) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "receipts are temporarily unavailable").into_response()
+        }
     }
 }
 
@@ -896,6 +969,17 @@ async fn handle(
     // (end a session) on one endpoint.
     if !matches!(method, Method::GET | Method::POST | Method::DELETE) {
         return early_denial(&st, EVENT_DENY_METHOD, &method_name, path, StatusCode::METHOD_NOT_ALLOWED, "method not allowed", started);
+    }
+    // DNS rebinding makes a browser talk to this server under the attacker's
+    // hostname, so the Host it carries gives it away.
+    if !st.allowed_hosts.is_empty() {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| uri.authority().map(|a| a.as_str()));
+        if !host.map_or(false, |h| st.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
+            return early_denial(&st, EVENT_DENY_HOST, &method_name, path, StatusCode::MISDIRECTED_REQUEST, "host not allowed", started);
+        }
     }
     if !st.allowed_paths.is_empty() && !st.allowed_paths.iter().any(|p| p == uri.path()) {
         return early_denial(&st, EVENT_DENY_PATH, &method_name, path, StatusCode::NOT_FOUND, "not found", started);
@@ -957,7 +1041,7 @@ async fn handle(
     // Per-tool scope: tools/call bodies require their mapped scope,
     // everything else falls back to the default `--scope`.
     let need = st.policy.scope_for(if is_tool_call { Some(tool_name.as_str()) } else { None });
-    let claims = match authorize_with_retry_after_tool(
+    let claims = match authorize_detailed(
         &st.auth,
         &st.ops,
         need,
@@ -973,12 +1057,15 @@ async fn handle(
             st.metrics.record("allow");
             c
         }
-        Err((status, ev, retry)) => {
-            st.metrics.record(ev);
+        Err(d) => {
+            st.metrics.record(d.event);
             // Denials get receipts too: the decision is exactly what an
-            // auditor needs. No claims exist yet, so the chain is "unknown".
-            st.ledger.emit("unknown", &tool_name, args_hash, receipts::empty_hash(), ev, None);
-            return denied_response(status, retry, challenge_for(&st, status, token, need));
+            // auditor needs. A caller whose token verified (scope and rate
+            // denials) is on their own chain; only a request that failed
+            // authentication has no identity and goes to the shared one.
+            let chain = d.cid.as_deref().unwrap_or(mcpn_runtime::UNKNOWN_CID);
+            st.ledger.emit(chain, &tool_name, args_hash, receipts::empty_hash(), d.event, None);
+            return denied_response(d.status, d.retry_after, challenge_for(&st, d.status, token, need));
         }
     };
 
@@ -1001,7 +1088,8 @@ async fn handle(
                 if is_tool_call { Some(tool_name.as_str()) } else { None },
             );
             st.metrics.record(EVENT_DENY_SESSION);
-            st.ledger.emit("unknown", &tool_name, args_hash.clone(), receipts::empty_hash(), EVENT_DENY_SESSION, None);
+            // The caller is verified here, so the denial is on their chain.
+            st.ledger.emit(&claims.cid, &tool_name, args_hash.clone(), receipts::empty_hash(), EVENT_DENY_SESSION, None);
             return (StatusCode::FORBIDDEN, "session belongs to another caller").into_response();
         }
     }
@@ -1404,6 +1492,7 @@ mod tests {
                 nbf: now - 10.0,
                 exp: now + 300.0,
                 jti: None,
+                aud: None,
             },
             sk,
         )
@@ -1451,6 +1540,7 @@ mod tests {
             stream_max: Duration::from_secs(30),
             max_stream_bytes: 1 << 20,
             allowed_origins: vec![],
+            allowed_hosts: vec![],
             allowed_paths: vec![],
             sessions: sessions::SessionTable::default(),
         };
@@ -1477,6 +1567,7 @@ mod tests {
                     nbf: now - 10.0,
                     exp: now + 300.0,
                     jti: None,
+                    aud: None,
                 },
                 &sk,
             )
@@ -1506,6 +1597,27 @@ mod tests {
             let r = send(&st, m.clone(), "/mcp", &[], &invoke, "").await;
             assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{}", m);
         }
+    }
+
+    /// A rebinding page reaches the proxy under the attacker's hostname.
+    #[tokio::test]
+    async fn requests_for_an_unlisted_host_are_refused() {
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        s.allowed_hosts = vec!["mcp.example.com".to_string(), "127.0.0.1:8090".to_string()];
+        let st = Arc::new(s);
+        for host in ["evil.example", "mcp.example.com.evil.example", "mcp.example.com:9999", "127.0.0.1", ""] {
+            let hdrs: Vec<(&str, &str)> = if host.is_empty() { vec![] } else { vec![("host", host)] };
+            let r = send(&st, Method::POST, "/mcp", &hdrs, &invoke, CALL_ECHO).await;
+            assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST, "Host {:?}", host);
+        }
+        for host in ["mcp.example.com", "MCP.Example.COM", "127.0.0.1:8090"] {
+            let r = send(&st, Method::POST, "/mcp", &[("host", host)], &invoke, CALL_ECHO).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "Host {:?} is listed", host);
+        }
+        // Not configured: any Host is accepted, as before.
+        let (open, open_token, _) = test_state();
+        let r = send(&open, Method::POST, "/mcp", &[("host", "anything.example")], &open_token, CALL_ECHO).await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
@@ -1570,6 +1682,8 @@ mod tests {
 
         let hijack = send(&st, Method::POST, "/mcp", &[("mcp-session-id", "s1")], &bob, CALL_ECHO).await;
         assert_eq!(hijack.status(), StatusCode::FORBIDDEN, "bob must not use alice's session");
+        assert_eq!(decisions(&st, "bob"), ["deny_session"], "the denial is on bob's own chain");
+        assert!(decisions(&st, "unknown").is_empty());
         // alice may; the upstream is gone now, so passing the check ends in 502.
         let again = send(&st, Method::POST, "/mcp", &[("mcp-session-id", "s1")], &alice, CALL_ECHO).await;
         assert_eq!(again.status(), StatusCode::BAD_GATEWAY);
@@ -1680,7 +1794,7 @@ mod tests {
         let first = body.next().await.unwrap().unwrap();
         assert_eq!(&first[..], b"data: first\n\n");
         assert!(t0.elapsed() < Duration::from_millis(500), "first event waited for the stream: {:?}", t0.elapsed());
-        assert!(st.ledger.seal_for("alice").is_none(), "no receipt until the stream ends");
+        assert!(st.ledger.seal_for("alice").is_err(), "no receipt until the stream ends");
 
         let mut rest = Vec::new();
         while let Some(chunk) = body.next().await {
@@ -1978,6 +2092,80 @@ mod tests {
         assert_eq!(www_auth(&r).as_deref(), Some(r#"Bearer realm="mcpn""#));
     }
 
+    // --- receipts: attribution, /seal and readiness ----------------------
+
+    fn decisions(st: &Arc<AppState>, cid: &str) -> Vec<String> {
+        match st.ledger.seal_for(cid) {
+            Ok(s) => s.receipts.iter().map(|r| r["decision"].as_str().unwrap().to_string()).collect(),
+            Err(_) => vec![],
+        }
+    }
+
+    fn ledger() -> ReceiptLedger {
+        ReceiptLedger::new(mcpn_runtime::SigningKey::from_bytes(&[7u8; 32]), "t".into())
+    }
+
+    /// Regression: scope and rate denials of a verified caller went on the
+    /// shared `unknown` chain, so the caller's own chain never showed them.
+    #[tokio::test]
+    async fn denials_are_receipted_on_the_verified_callers_chain() {
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        s.ledger = ledger();
+        s.ops = Ops::new(0.001, 1.0, None, "test"); // one request, then rate-limited
+        let st = Arc::new(s);
+
+        // Unauthenticated: no identity, so the shared chain.
+        assert_eq!(post_raw(&st, None, CALL_ECHO.into()).await.status(), StatusCode::UNAUTHORIZED);
+        // Authenticated but missing the scope for `admin`.
+        assert_eq!(post(&st, &invoke, CALL_ADMIN.into()).await, StatusCode::FORBIDDEN);
+        // Allowed once (closed port: upstream error), then rate-limited.
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::BAD_GATEWAY);
+        assert_eq!(post(&st, &invoke, CALL_ECHO.into()).await, StatusCode::TOO_MANY_REQUESTS);
+
+        assert_eq!(decisions(&st, "alice"), ["deny_scope", "upstream_error", "deny_rate"]);
+        assert_eq!(decisions(&st, "unknown"), ["deny_unauthorized"], "only the unauthenticated request");
+    }
+
+    #[tokio::test]
+    async fn seal_reports_a_chain_too_long_to_carry() {
+        let dir = std::env::temp_dir().join(format!("mcpn-seal-{}", std::process::id()));
+        let (mut s, invoke, _) = base_state(None, Config::default());
+        // The size limit applies to a stored (durable) chain; an in-memory one is capped already.
+        s.ledger = ledger().with_dir(dir.clone()).unwrap().with_seal_limit(1);
+        let st = Arc::new(s);
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, format!("Bearer {}", invoke).parse().unwrap());
+
+        let none = seal(State(st.clone()), h.clone()).await.into_response();
+        assert_eq!(none.status(), StatusCode::NOT_FOUND);
+        post(&st, &invoke, CALL_ECHO.into()).await;
+        assert_eq!(seal(State(st.clone()), h.clone()).await.into_response().status(), StatusCode::OK);
+        post(&st, &invoke, CALL_ECHO.into()).await;
+        let long = seal(State(st.clone()), h).await.into_response();
+        assert_eq!(long.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(long.into_body(), 1 << 16).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("receipts-verify"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_receipts_that_cannot_be_stored() {
+        let dir = std::env::temp_dir().join(format!("mcpn-ready-{}", std::process::id()));
+        let (mut s, _, _) = base_state(None, Config::default());
+        s.ledger = ledger().with_dir(dir.clone()).unwrap();
+        let st = Arc::new(s);
+        assert_eq!(readyz(State(st.clone())).await.into_response().status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir); // the disk goes away
+        assert!(st.ledger.emit("alice", "echo", receipts::empty_hash(), receipts::empty_hash(), "allow", None).is_none());
+        assert_eq!(
+            readyz(State(st.clone())).await.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let metrics_text = st.ledger.render_metrics();
+        assert!(metrics_text.contains("mcpn_receipts_healthy 0"), "{}", metrics_text);
+    }
+
     // --- startup config rules (fail closed) ---------------------------
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -2035,7 +2223,7 @@ mod tests {
     /// would trigger the ignored-key warning.
     #[test]
     fn known_keys_cover_every_config_field() {
-        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nallowed_origins=[]\nallowed_paths=[]\nstream_idle_timeout_secs=1\nstream_max_secs=1\nmax_stream_bytes=1\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
+        let sample = "listen=\"a\"\nupstream=\"a\"\npubkey=\"a\"\nscope=\"a\"\ntls_cert=\"a\"\ntls_key=\"a\"\nmax_body=1\nmax_headers=1\nrate=1.0\nburst=1.0\naudit_log=\"a\"\njwks_url=\"a\"\njwt_issuer=\"a\"\njwt_audience=\"a\"\nresource_metadata_url=\"a\"\nreceipts_dir=\"a\"\nrevoked_jtis_file=\"a\"\nallowed_hosts=[]\nallowed_origins=[]\nallowed_paths=[]\nstream_idle_timeout_secs=1\nstream_max_secs=1\nmax_stream_bytes=1\nallowed_upstream_hosts=[]\nallow_private_upstream=true\nallowed_upstream_ports=[]\nallowed_response_content_types=[]\nmax_upstream_bytes=1\nissuer_key=\"a\"\npolicy_version=\"a\"\npool_max_idle_per_host=1\npool_idle_timeout_secs=1\ntcp_keepalive_secs=1\nrequest_timeout_secs=1\nconnect_timeout_secs=1\n[tool_scopes]\nx=\"y\"\n";
         let cfg: Config = toml::from_str(sample).expect("sample parses into Config");
         assert!(cfg.resource_metadata_url.is_some());
         assert!(config_warnings(sample).is_empty(), "{:?}", config_warnings(sample));

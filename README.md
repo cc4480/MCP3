@@ -1,11 +1,7 @@
 # mcp3 — hardened + simplified successor to mcp2
 
-Staged at `/tmp/mcp3` (sandbox cannot write to Desktop directly).
-To place it on your Desktop, run this once in PowerShell:
-
-```powershell
-Copy-Item -Recurse -Force C:\tmp\mcp3 "$env:USERPROFILE\OneDrive\Desktop\mcp3"
-```
+Build and test: `cd rust && cargo test --workspace`. Keep `rust/target` out of
+OneDrive (set `CARGO_TARGET_DIR`), it is hundreds of MB.
 
 Source base: copy of `mcp2/rust` (`mcpn-auth`, `mcpn-runtime`, `mcpn-proxy`, `mcpn-core`).
 
@@ -34,16 +30,21 @@ Speed + simplicity:
 
 ```bash
 python test_v3_improvements.py          # 4/4 passed (policy/metrics/JWK-dispatch mirrors)
-cargo test --workspace --offline       # 101 passed, 0 failed (auth 10, cli 2, core 7, proxy 42, runtime 40)
+cargo test --workspace --offline       # 121 passed, 0 failed (auth 10, cli 5, core 7, proxy 55, runtime 44)
 cargo test -p mcpn-auth --features jwt # 6/6 incl. ES256 accept + expired/tampered/oct/crv-mismatch reject
-python live_drive.py                   # 18/18 against real binaries (see below)
+python live_drive.py                   # real binaries over HTTP (cargo build --workspace first;
+                                       # MCPN_TARGET_DIR overrides the target dir)
 cargo check --workspace                # zero warnings
 mcpn --help                            # unified CLI: keygen/mint/config-check/doctor/audit-verify/serve/proxy
 mcpn audit-verify audit.log            # check the audit log's hash chain (oldest file first)
+mcpn receipts-verify --pub issuer_pub.pem --genesis receipts/<caller>.jsonl
+mcpn mint ... --aud mcpn-prod          # audience-bound token; prints its jti on stderr
+mcpn revoke --file revoked.txt <jti>   # live revocation, no restart
 python verify_mcp3.py verify fixtures/session-test.mcp3r fixtures/session-test.pub
                                        # cross-language receipt check: Rust-signed, Python-verified
 python golden_check.py                 # golden vector reproduced byte-for-byte in Python
-python live_drive.py                   # 21/21 incl. live /seal -> offline verify of proxy-emitted receipts
+                                       # 21 checks, incl. live /seal -> offline verify, and the
+                                       # stored chain -> `mcpn receipts-verify`
 ```
 
 `live_drive.py` starts the built `mcpn-proxy` + `mcpn-core` and observes:

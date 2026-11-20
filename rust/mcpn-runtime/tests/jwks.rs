@@ -222,6 +222,7 @@ async fn ed25519_tokens_cannot_claim_the_reserved_caller() {
                 nbf: now - 10.0,
                 exp: now + 300.0,
                 jti: None,
+                aud: None,
             },
             &sk,
         )

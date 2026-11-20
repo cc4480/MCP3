@@ -7,6 +7,12 @@ pubkey = "issuer_pub.pem"
 # jwks_url = "https://idp.example.com/.well-known/jwks.json"
 # jwt_issuer = "https://idp.example.com"
 # jwt_audience = "mcp-n"
+# Local tokens: set jwt_audience and mint with `mcpn mint --aud <same value>`, so
+# a token minted for another server that trusts the same issuer key is refused
+# (a warning is printed if it is unset). Every minted token has a `jti`; revoke
+# one while the server runs with `mcpn revoke --file revoked.txt <jti|token>`
+# and point this at the same file (re-read within ~2 s, no restart):
+# revoked_jtis_file = "revoked.txt"
 # Set exactly one of pubkey / jwks_url. With jwks_url, set jwt_issuer and
 # jwt_audience too (a warning is printed otherwise). The JWKS is fetched with a
 # 5 s timeout, cached for 5 min, and re-fetched at most once per 10 s, and only
@@ -55,6 +61,11 @@ burst = 100.0
 # that is not listed here gets 403. Requests with no Origin (non-browser
 # clients) are unaffected. Default: none listed, so no browser origin is accepted.
 # allowed_origins = ["https://app.example.com"]
+# The Host values this proxy answers to; any other gets 421. A DNS-rebinding
+# page reaches the proxy under the attacker's hostname, so this stops it even
+# when it sends no Origin. Include the port when clients send one.
+# Default: empty, which accepts any Host.
+# allowed_hosts = ["mcp.example.com"]
 # Mcp-Session-Id is bound to the caller that opened it: another caller
 # presenting it gets 403.
 
@@ -97,5 +108,14 @@ connect_timeout_secs = 10
 #   base64url seed text file, or PKCS8 PEM (`mcpn keygen` default).
 # Absent = verify-only mode (auth still enforced, no receipts emitted).
 # issuer_key = "issuer.key"
+# Keep receipts across restarts: one append-only JSONL chain per caller in this
+# directory (requires issuer_key). Without it receipts live in memory and are
+# lost on restart. Nothing in it is ever truncated or deleted by the proxy.
+# Verify a chain offline, from GENESIS, with the issuer public key:
+#   mcpn receipts-verify --pub issuer_pub.pem --genesis receipts/<file>.jsonl
+# A verified caller's denials (scope, rate, session) are on that caller's own
+# chain; only requests that failed authentication share the `unknown` chain.
+# /seal returns a sealed session for chains up to 50,000 receipts.
+# receipts_dir = "receipts"
 # Stamped on every receipt; bump when the policy changes.
 # policy_version = "2026-11-14.1"

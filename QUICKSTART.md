@@ -26,9 +26,14 @@ Keep `issuer.key` secret. The `.pem` file is what servers verify against.
 ## 2. Mint a token
 
 ```sh
-mcpn mint --key issuer.key --cid demo --scope mcp:tools:invoke --ttl 3600
-# eyJjaWQiOiJkZW1vIiwi...
+mcpn mint --key issuer.key --cid demo --scope mcp:tools:invoke --ttl 3600 --aud mcpn-core
+# eyJjaWQiOiJkZW1vIiwi...        (the token's jti is printed on stderr)
 ```
+
+`--aud` binds the token to one server: set `jwt_audience = "mcpn-core"` in its
+config and tokens minted for any other audience are refused. To revoke a token
+while the server runs, set `revoked_jtis_file = "revoked.txt"` and run
+`mcpn revoke --file revoked.txt <jti-or-token>`.
 
 ## 3. Serve
 

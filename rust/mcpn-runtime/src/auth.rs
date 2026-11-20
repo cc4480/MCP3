@@ -1,6 +1,7 @@
 //! Shared bearer-token verifier: Ed25519 or JWKS/OIDC.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -149,11 +150,77 @@ pub enum Verifier {
     Jwks(JwksBackend),
 }
 
+/// How often a revocation file is checked for changes.
+const REVOCATION_POLL_SECS: f64 = 2.0;
+
+#[derive(Default)]
+struct RevocationState {
+    jtis: HashSet<String>,
+    /// (mtime, length) of the file when it was last read.
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    last_check: f64,
+    checked_once: bool,
+}
+
+/// A file of revoked token ids, one per line (`#` starts a comment). It is
+/// re-read when its modification time or size changes, checked at most every
+/// `poll_secs`, so `mcpn revoke` takes effect on a running server within
+/// seconds and without a restart. If the file later becomes unreadable the last
+/// good list stays in force: a revocation can never be undone by breaking the
+/// file.
+struct RevocationFile {
+    path: PathBuf,
+    poll_secs: f64,
+    state: Mutex<RevocationState>,
+}
+
+impl RevocationFile {
+    fn is_revoked(&self, jti: &str) -> bool {
+        let now = now_secs();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.checked_once || now - st.last_check >= self.poll_secs {
+            st.checked_once = true;
+            st.last_check = now;
+            if let Ok(meta) = std::fs::metadata(&self.path) {
+                let stamp = (meta.modified().ok(), meta.len());
+                if st.stamp != Some(stamp) {
+                    match std::fs::read_to_string(&self.path) {
+                        Ok(text) => {
+                            st.jtis = parse_revocations(&text);
+                            st.stamp = Some(stamp);
+                        }
+                        Err(e) => eprintln!(
+                            "mcpn: warning: cannot read revocation file {}: {} (keeping the last good list)",
+                            self.path.display(),
+                            e
+                        ),
+                    }
+                }
+            }
+            // A missing file simply means nothing is revoked yet.
+        }
+        st.jtis.contains(jti)
+    }
+}
+
+fn parse_revocations(text: &str) -> HashSet<String> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect()
+}
+
 pub struct AuthState {
     verifier: Verifier,
     /// Revoked JWT IDs. Tokens without a `jti` (including all pre-jti
     /// Ed25519 tokens) skip this check, so old tokens keep working.
     denied_jtis: Mutex<HashSet<String>>,
+    /// Revocations loaded from a file that operators append to.
+    revocations: Option<RevocationFile>,
+    /// For local Ed25519 tokens: the audience they must have been minted for.
+    /// (JWTs are checked against the audience inside the JWT verifier.)
+    audience: Option<String>,
 }
 
 impl AuthState {
@@ -161,7 +228,33 @@ impl AuthState {
         AuthState {
             verifier: Verifier::Ed25519(vk),
             denied_jtis: Mutex::new(HashSet::new()),
+            revocations: None,
+            audience: None,
         }
+    }
+
+    /// Require local Ed25519 tokens to have been minted for `audience`
+    /// (`mcpn mint --aud`). Without it, a token minted for one server is
+    /// accepted by every server that trusts the same issuer key.
+    pub fn with_audience(mut self, audience: Option<String>) -> Self {
+        self.audience = audience;
+        self
+    }
+
+    /// Honour a revocation file (see `mcpn revoke`).
+    pub fn with_revocation_file(self, path: PathBuf) -> Self {
+        self.with_revocation_file_polling(path, REVOCATION_POLL_SECS)
+    }
+
+    /// [`with_revocation_file`](Self::with_revocation_file) with an explicit
+    /// poll interval (tests use a short one).
+    pub fn with_revocation_file_polling(mut self, path: PathBuf, poll_secs: f64) -> Self {
+        self.revocations = Some(RevocationFile {
+            path,
+            poll_secs,
+            state: Mutex::new(RevocationState::default()),
+        });
+        self
     }
 
     pub fn jwks(url: String, issuer: Option<String>, audience: Option<String>) -> Self {
@@ -177,6 +270,8 @@ impl AuthState {
         AuthState {
             verifier: Verifier::Jwks(JwksBackend::new(url, issuer, audience, opts)),
             denied_jtis: Mutex::new(HashSet::new()),
+            revocations: None,
+            audience: None,
         }
     }
 
@@ -209,8 +304,16 @@ impl AuthState {
         if claims.cid.is_empty() || claims.cid == UNKNOWN_CID {
             return None;
         }
+        if let (Verifier::Ed25519(_), Some(want)) = (&self.verifier, &self.audience) {
+            if claims.aud.as_deref() != Some(want.as_str()) {
+                return None;
+            }
+        }
         if let Some(jti) = claims.jti.as_deref() {
-            if self.denied_jtis.lock().unwrap().contains(jti) {
+            if self.denied_jtis.lock().unwrap_or_else(|e| e.into_inner()).contains(jti) {
+                return None;
+            }
+            if self.revocations.as_ref().map_or(false, |r| r.is_revoked(jti)) {
                 return None;
             }
         }

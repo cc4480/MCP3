@@ -75,6 +75,8 @@ pub fn verify_jwt(
             .get("jti")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        // `jsonwebtoken` has already enforced `aud` against the configured audience.
+        aud: None,
     })
 }
 
