@@ -33,6 +33,7 @@ mod budgets;
 mod pins;
 mod receipts;
 mod sessions;
+mod upstream_auth;
 
 use receipts::ReceiptLedger;
 
@@ -116,6 +117,10 @@ struct Config {
     /// Ed25519 issuer signing key for receipts: raw 32-byte seed, base64url
     /// seed, or PKCS8 PEM (`mcpn keygen` output). Absent = verify-only mode.
     issuer_key: Option<String>,
+    /// File whose trimmed contents are the upstream's own bearer token
+    /// (e.g. AlterEgo's session token), injected after the header strip
+    /// step. Fail-closed: a configured-but-unreadable file aborts startup.
+    upstream_auth_token_file: Option<String>,
     /// Directory for durable receipts: one append-only JSONL chain per caller,
     /// kept across restarts. Without it receipts live in memory only and are
     /// lost on restart. Requires `issuer_key`.
@@ -168,6 +173,9 @@ struct AppState {
     budgets: mcpn_runtime::budget_store::BudgetStore,
     /// Manifest pinning (HARDENED_PROFILE section 4), when a lockfile is configured.
     pins: Option<pins::Pins>,
+    /// Upstream bearer token, injected into forwarded requests after
+    /// the strip step (the client's JWT never goes upstream).
+    upstream_token: Option<String>,
 }
 
 /// Default port for an allowed scheme.
@@ -488,6 +496,7 @@ const KNOWN_KEYS: &[&str] = &[
     "allowed_response_content_types",
     "max_upstream_bytes",
     "issuer_key",
+    "upstream_auth_token_file",
     "receipts_dir",
     "policy_version",
     "pool_max_idle_per_host",
@@ -826,6 +835,23 @@ async fn main() {
             ReceiptLedger::disabled()
         }
     };
+    // Upstream credential injection (gap-audit Step 4, "lite"): the proxy
+    // strips the client's Authorization by design, so an upstream that runs
+    // its own bearer auth (AlterEgo) needs its token presented from a local
+    // file. Loaded once, fail-closed, never logged.
+    let upstream_token = match arg(&args, "--upstream-auth-token-file").or(cfg.upstream_auth_token_file) {
+        Some(ref src) => match upstream_auth::load_upstream_token(std::path::Path::new(src)) {
+            Ok(t) => {
+                println!("upstream auth: injecting bearer token from {}", src);
+                Some(t)
+            }
+            Err(e) => {
+                eprintln!("bad upstream auth token file: {}", e);
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
     let budget_file = arg(&args, "--budget-file").or(cfg.budget_file).map(PathBuf::from);
     if !cost_rules.is_empty() && budget_file.is_none() {
         eprintln!("mcpn-proxy: warning: cost budgets are kept in memory only and reset on restart; set budget_file to keep them");
@@ -890,6 +916,7 @@ async fn main() {
         sessions: sessions::SessionTable::default(),
         budgets,
         pins,
+        upstream_token,
     });
 
     let app = Router::new()
@@ -1279,6 +1306,11 @@ async fn handle(
             continue;
         }
         request = request.header(k.clone(), v.clone());
+    }
+    // Present the upstream's own token (never the client's JWT, which the
+    // strip step above has already removed).
+    if let Some(token) = &st.upstream_token {
+        request = upstream_auth::apply(request, token);
     }
     request = request.body(body);
 
@@ -1798,6 +1830,7 @@ mod tests {
             sessions: sessions::SessionTable::default(),
             budgets: mcpn_runtime::budget_store::BudgetStore::disabled(),
             pins: None,
+            upstream_token: None,
         };
         TEST_KEY.with(|k| *k.borrow_mut() = Some(sk.clone()));
         (state, mint(&sk, &[INVOKE]), mint(&sk, &[INVOKE, "mcp:admin"]))
