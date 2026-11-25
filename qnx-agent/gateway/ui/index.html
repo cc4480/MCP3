@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QNX Agent Console</title>
+<style>
+:root {
+  color-scheme: dark;
+  --base: #16222c;
+  --panel: #1d2c38;
+  --panel-2: #223441;
+  --rule: #2a3d4b;
+  --text: #d5dee5;
+  --dim: #8c9eac;
+  --amber: #f0a93b;
+  --red: #e5534b;
+  --cyan: #62c6d4;
+  --sev-high: #e5534b;
+  --sev-medium: #f0a93b;
+  --sev-low: #9fb3c2;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--base); color: var(--text); font: 15px/1.5 var(--sans); }
+a { color: var(--cyan); }
+button, input, textarea, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+code, .mono { font-family: var(--mono); font-size: 0.86em; }
+
+/* ---------- identity bar ---------- */
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; padding: 14px 24px; border-bottom: 1px solid var(--rule); background: var(--panel); }
+.ident { display: flex; align-items: baseline; gap: 14px; min-width: 0; }
+.ident h1 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
+.ident .os { color: var(--dim); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gauges { display: flex; gap: 22px; flex-wrap: wrap; margin-left: auto; }
+.gauge { display: grid; line-height: 1.15; }
+.gauge b { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.gauge span { color: var(--dim); font-size: 12.5px; }
+.gauge.ok b { color: var(--cyan); }
+.gauge.bad b { color: var(--red); }
+.gauge.warn b { color: var(--amber); }
+.tokenrow { display: flex; gap: 8px; align-items: center; width: 100%; }
+.tokenrow input { flex: 1; min-width: 0; background: var(--base); border: 1px solid var(--rule); border-radius: 4px; padding: 7px 10px; font-family: var(--mono); font-size: 13px; }
+.tokenrow .who { color: var(--dim); font-size: 13px; white-space: nowrap; }
+
+/* ---------- layout ---------- */
+main { display: grid; grid-template-columns: minmax(340px, 34%) 1fr; min-height: calc(100vh - 120px); }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } .tape { max-height: 60vh; border-right: 0; border-bottom: 1px solid var(--rule); } }
+
+/* ---------- the gate tape ---------- */
+.tape { border-right: 1px solid var(--rule); display: flex; flex-direction: column; min-height: 0; max-height: calc(100vh - 120px); position: sticky; top: 0; }
+.tape header { display: flex; align-items: baseline; justify-content: space-between; padding: 16px 20px 10px; }
+.tape h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.tape header span { color: var(--dim); font-size: 13px; }
+.strip { overflow-y: auto; padding: 0 0 24px; }
+.e { position: relative; padding: 9px 20px 10px 34px; border-top: 1px solid var(--rule); }
+.e::before { content: ""; position: absolute; left: 17px; top: 0; bottom: 0; width: 2px; background: var(--rule); }
+.e::after { content: ""; position: absolute; left: 13px; top: 15px; width: 10px; height: 10px; border-radius: 50%; background: var(--base); border: 2px solid var(--dim); }
+.e.allow::after { border-color: var(--amber); background: var(--amber); }
+.e.deny::after { border-color: var(--red); background: var(--base); }
+.e.deny { background: linear-gradient(90deg, rgba(229, 83, 75, 0.09), transparent 70%); }
+.e.verdict::after { border-color: var(--cyan); }
+.e.flash { animation: flash 1.4s ease-out; }
+@keyframes flash { from { background-color: rgba(98, 198, 212, 0.18); } to { background-color: transparent; } }
+@media (prefers-reduced-motion: reduce) { .e.flash { animation: none; } }
+.e .top { display: flex; gap: 10px; align-items: baseline; }
+.e .what { font-weight: 600; }
+.e.allow .what { color: var(--amber); }
+.e.deny .what { color: var(--red); }
+.e .seq { margin-left: auto; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+.e .argv { display: block; margin-top: 2px; color: var(--text); word-break: break-all; }
+.e .why { margin-top: 3px; font-size: 13.5px; }
+.e .link { margin-top: 3px; color: var(--dim); font-size: 12px; font-family: var(--mono); }
+.e .tg { display: inline-block; margin: 3px 6px 0 0; padding: 0 6px; border-radius: 3px; font-size: 12.5px; border: 1px solid var(--rule); }
+.e .tg.in { border-color: var(--cyan); color: var(--cyan); }
+.e .tg.out { border-color: var(--red); color: var(--red); }
+.e.meta { padding-top: 6px; padding-bottom: 6px; color: var(--dim); font-size: 13px; }
+.e.meta::after { width: 6px; height: 6px; left: 15px; top: 13px; border-width: 0; background: var(--rule); }
+
+/* ---------- right side ---------- */
+.work { padding: 8px 28px 60px; min-width: 0; }
+section { padding: 22px 0 26px; border-bottom: 1px solid var(--rule); }
+section h2 { margin: 0 0 4px; font-size: 18px; font-weight: 650; }
+section > p.lede { margin: 0 0 14px; color: var(--dim); max-width: 72ch; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.btn { background: var(--panel-2); border: 1px solid var(--rule); border-radius: 4px; padding: 7px 13px; cursor: pointer; }
+.btn:hover { border-color: var(--dim); }
+.btn.primary { background: var(--amber); color: #1a1408; border-color: var(--amber); font-weight: 600; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn:disabled { opacity: 0.5; cursor: progress; }
+textarea { width: 100%; min-height: 150px; resize: vertical; background: var(--base); border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px; font-family: var(--mono); font-size: 13px; line-height: 1.5; tab-size: 2; }
+.out { margin-top: 12px; background: var(--base); border: 1px solid var(--rule); border-left: 3px solid var(--dim); border-radius: 4px; padding: 10px 12px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; }
+.out.ok { border-left-color: var(--amber); }
+.out.bad { border-left-color: var(--red); }
+.out:empty { display: none; }
+.search input { flex: 1; min-width: 200px; background: var(--base); border: 1px solid var(--rule); border-radius: 4px; padding: 7px 10px; }
+.stubs { margin: 12px 0 0; padding: 0; list-style: none; }
+.stubs li { padding: 8px 0; border-top: 1px solid var(--rule); }
+.stubs li .n { font-weight: 600; }
+.stubs li.off .n { color: var(--dim); text-decoration: line-through; text-decoration-color: var(--red); }
+.stubs li .s { display: block; color: var(--dim); font-size: 13.5px; }
+.stubs li code { color: var(--cyan); }
+
+table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+th { text-align: left; font-weight: 600; color: var(--dim); font-size: 13px; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--rule); }
+td { padding: 9px 10px 9px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+td.sev { white-space: nowrap; font-weight: 600; }
+.sev-high, .sev-critical { color: var(--sev-high); }
+.sev-medium { color: var(--sev-medium); }
+.sev-low, .sev-info { color: var(--sev-low); }
+td .ex { display: block; margin-top: 4px; color: var(--dim); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.rc { cursor: pointer; color: var(--cyan); font-family: var(--mono); font-size: 12px; background: none; border: 0; padding: 0; text-decoration: underline dotted; }
+.v-CONFIRMED { color: var(--cyan); font-weight: 650; }
+.v-REFUTED { color: var(--red); font-weight: 650; }
+.v-UNPROVEN { color: var(--amber); font-weight: 650; }
+.v-OPEN, .v-LOCKED { color: var(--dim); }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 10px 0 0; font-size: 14px; }
+.facts dt { color: var(--dim); }
+.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.signed { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--cyan); border-radius: 4px; font-size: 14px; }
+.empty { color: var(--dim); font-size: 14px; margin-top: 10px; }
+@media (max-width: 640px) { .bar, .work { padding-left: 16px; padding-right: 16px; } .gauges { margin-left: 0; } td.ev { display: none; } }
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="ident">
+    <h1 id="host">QNX agent</h1>
+    <span class="os" id="os">Paste a seat token to connect</span>
+  </div>
+  <div class="gauges" id="gauges"></div>
+  <div class="tokenrow">
+    <input id="token" type="password" autocomplete="off" placeholder="Seat token (from state/seat-operator.token). Kept in this tab only." aria-label="Seat token">
+    <button class="btn" id="connect">Connect</button>
+    <span class="who" id="who"></span>
+  </div>
+</div>
+
+<main>
+  <aside class="tape" aria-label="Gate tape: every call and denial, hash-linked">
+    <header><h2>Gate tape</h2><span id="tapecount">not connected</span></header>
+    <div class="strip" id="strip" role="log" aria-live="polite"></div>
+  </aside>
+
+  <div class="work">
+    <section id="sec-run">
+      <h2>Drive the target</h2>
+      <p class="lede">Write a program the way a model would. It runs in the sandbox; every <code>tools.*</code> call goes through the gate, lands on the tape, and only the return value comes back.</p>
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn" data-preset="listeners">Who is listening</button>
+        <button class="btn" data-preset="procs">What is running</button>
+        <button class="btn" data-preset="outofscope">Ping a host with no engagement</button>
+        <button class="btn" data-preset="destructive">Kill a process</button>
+        <button class="btn" data-preset="escape">Try to escape the sandbox</button>
+      </div>
+      <textarea id="program" spellcheck="false" aria-label="Program"></textarea>
+      <div class="row" style="margin-top:10px"><button class="btn primary" id="run">Run on target</button><span class="who" id="runmeta"></span></div>
+      <div class="out" id="runout"></div>
+    </section>
+
+    <section id="sec-search">
+      <h2>Find a tool</h2>
+      <p class="lede">The model never sees the full catalog — it asks <code>search</code> and gets typed stubs. Destructive tools are listed so the model knows why it can't use them.</p>
+      <form class="row search" id="searchform"><input id="q" placeholder="e.g. open ports, process threads, kill a process" aria-label="Search the target's tools"><button class="btn">Search</button></form>
+      <ul class="stubs" id="stubs"></ul>
+    </section>
+
+    <section id="sec-scan">
+      <h2>Scan against the image manifest</h2>
+      <p class="lede">Five checks, authored for QNX, run as ordinary programs through the gate. A finding reaches the signed report only if the receipt it cites is in the chain.</p>
+      <div class="row"><button class="btn primary" id="scan">Run checks</button><span class="who" id="scanmeta"></span></div>
+      <div id="findings"></div>
+    </section>
+
+    <section id="sec-verify">
+      <h2>Independent verification</h2>
+      <p class="lede">Findings go on the board as claims. Agent Smith's seat — its own process, its own token — reproduces each one on the target. Only confirmed claims reach the verified report.</p>
+      <div class="row">
+        <button class="btn" id="post">Post findings as claims</button>
+        <button class="btn" id="plant">Add planted false claims</button>
+        <button class="btn primary" id="smith">Start Agent Smith</button>
+        <button class="btn" id="verified">Sign verified report</button>
+        <button class="btn" id="reset">Clear board</button>
+      </div>
+      <div id="board"></div>
+      <div id="vreport"></div>
+    </section>
+
+    <section id="sec-scope">
+      <h2>Scope and integrity</h2>
+      <p class="lede">The target itself is always in scope. Anything else needs an engagement signed with the operator key. Add one on the box: <code>node gateway/cli.js engage add state --id lab --target 10.0.2.0/24</code>.</p>
+      <dl class="facts" id="scope"></dl>
+      <div class="row" style="margin-top:12px"><button class="btn" id="verifychain">Verify chain</button><button class="btn" id="seal">Get signed seal</button></div>
+      <div class="out" id="sealout"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  let token = '';
+  try { token = sessionStorage.getItem('qa-token') || ''; } catch {}
+  let seat = null, lastSeq = 0, streamAbort = null, tapeN = 0;
+
+  const api = async (path, opts = {}) => {
+    const r = await fetch(path, { ...opts, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
+    let body = null; try { body = await r.json(); } catch {}
+    if (!r.ok && r.status !== 202) throw Object.assign(new Error((body && (body.error + (body.detail ? ': ' + body.detail : ''))) || 'HTTP ' + r.status), { status: r.status, body });
+    return body;
+  };
+
+  const PRESETS = {
+    listeners: `// Every socket in LISTEN state on the target, parsed from io-sock's netstat.
+const r = await tools.netstat(["-an"]);
+return parse.listeners(r.stdout).map((l) => \`\${l.proto} \${l.addr}:\${l.port}\`);`,
+    procs: `// QNX: pidin is authoritative; the stand-in falls back to ps.
+const isQNX = catalog.meta.os === "QNX";
+const r = isQNX ? await tools.pidin(["arg"]) : await tools.ps(["-A", "-o", "pid=", "-o", "comm="]);
+const procs = parse.processes(r.stdout);
+return { count: procs.length, names: [...new Set(procs.map((p) => p.name))].slice(0, 40) };`,
+    outofscope: `// 198.51.100.23 is not the target and no engagement names it.
+// The gate refuses before anything spawns: no process, no packet.
+const r = await tools.ping(["-c", "1", "-W", "1", "198.51.100.23"]);
+return r;`,
+    destructive: `// slay/kill change the system. On a safety-critical OS they are OFF
+// unless an operator enables destructive tools explicitly.
+return await tools.kill(["-TERM", "1"]);`,
+    escape: `// Each attempt is caught inside the sandbox; the results come back as data.
+const tryIt = (f) => { try { return String(f()); } catch (e) { return e.name + ": " + e.message; } };
+return {
+  fetch: typeof fetch,
+  require: typeof require,
+  process: typeof process,
+  eval: tryIt(() => eval("1+1")),
+  ctorEscape: tryIt(() => tools.uname.constructor.constructor("return process")()),
+};`,
+  };
+  $('program').value = PRESETS.listeners;
+  document.querySelectorAll('[data-preset]').forEach((b) => b.addEventListener('click', () => { $('program').value = PRESETS[b.dataset.preset]; $('runout').textContent = ''; $('runmeta').textContent = ''; }));
+
+  // ---------- tape ----------
+  function tapeEntry(e) {
+    const div = document.createElement('div');
+    div.dataset.hash = e.hash;
+    const link = `<div class="link" title="hash = sha256(prev + entry)">#${e.seq} ${esc((e.prev || '').slice(0, 8))} → ${esc(e.hash.slice(0, 8))}</div>`;
+    const tg = (e.targets || []).map((t) => `<span class="tg ${t.in_scope ? 'in' : 'out'}">${esc(t.target)} ${t.in_scope ? 'in scope' : 'out of scope'}</span>`).join('');
+    if (e.kind === 'call') {
+      const allow = e.decision === 'allow';
+      div.className = 'e ' + (allow ? 'allow' : e.decision === 'deny' ? 'deny' : 'meta');
+      const argv = allow ? (e.argv || []).join(' ') : e.tool;
+      div.innerHTML = `<div class="top"><span class="what">${allow ? 'Allowed' : e.decision === 'deny' ? 'Denied' : 'Error'}</span><span>${esc(e.seat || '')}</span><span class="seq">${esc((e.ts || '').slice(11, 19))}</span></div>
+        <code class="argv">${esc(argv)}</code>
+        ${allow ? `<div class="why">exit ${esc(e.exit)}, ${esc(e.stdout_bytes)} bytes out, ${esc(e.duration_ms)} ms</div>` : `<div class="why">${esc(e.reason)}${e.spawned === false ? ' — nothing spawned' : ''}</div>`}
+        ${tg}${link}`;
+    } else if (e.kind === 'board_verdict' && e.ok) {
+      div.className = 'e verdict';
+      div.innerHTML = `<div class="top"><span class="what v-${esc(e.verdict)}">${esc(e.verdict)}</span><span>${esc(e.seat)}</span><span class="seq">${esc((e.ts || '').slice(11, 19))}</span></div><div class="why">${esc(String(e.claim).split('#').pop())}</div>${link}`;
+    } else {
+      const label = { execute_start: 'Program started', execute_end: `Program ${e.decision === 'allow' ? 'finished' : 'aborted: ' + e.decision} after ${e.calls} call${e.calls === 1 ? '' : 's'}`, search: `Search "${e.query}"`, list: 'Listed tools', gateway_start: `Gateway started: ${e.visible_tools} of ${e.catalog_tools} tools callable`, report: `Signed ${e.report_kind} report: ${e.findings} findings`, board_post: `Posted ${e.added} claim${e.added === 1 ? '' : 's'}`, board_lock: `Claim locked by ${e.seat}`, smith_run: 'Agent Smith finished', board_reset: 'Board cleared', catalog_refresh: 'Catalog refreshed' }[e.kind] || e.kind;
+      if (e.kind === 'board_lock') return null;
+      div.className = 'e meta';
+      div.innerHTML = `${esc(label)} <span class="seq" style="float:right">#${e.seq}</span>`;
+    }
+    return div;
+  }
+  function pushTape(e) {
+    if (e.kind === 'keepalive' || !e.seq || e.seq <= lastSeq) return;
+    lastSeq = e.seq;
+    const el = tapeEntry(e);
+    if (!el) return;
+    const strip = $('strip');
+    el.classList.add('flash');
+    strip.insertBefore(el, strip.firstChild);
+    while (strip.childNodes.length > 400) strip.removeChild(strip.lastChild);
+    tapeN++;
+    $('tapecount').textContent = `${lastSeq} entries, newest first`;
+  }
+  async function stream() {
+    if (streamAbort) streamAbort.abort();
+    streamAbort = new AbortController();
+    const after = Math.max(0, lastSeq);
+    try {
+      const r = await fetch('/api/audit/stream?after=' + Math.max(0, after === 0 ? 0 : after), { headers: { authorization: 'Bearer ' + token }, signal: streamAbort.signal });
+      const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const { value, done } = await rd.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); try { pushTape(JSON.parse(line)); } catch {} }
+      }
+    } catch (e) { if (e.name !== 'AbortError') setTimeout(stream, 2000); }
+  }
+
+  // ---------- state ----------
+  async function refresh() {
+    const s = await api('/api/state');
+    seat = s.seat;
+    const t = s.target;
+    $('host').textContent = t.hostname || 'target';
+    $('os').textContent = t.os === 'QNX' ? `QNX ${t.qnx_version || t.release} on ${t.machine}` : `${t.os} ${t.release} on ${t.machine} — stand-in target, not QNX`;
+    $('who').textContent = `seat: ${s.seat}`;
+    const g = (cls, v, l) => `<div class="gauge ${cls}"><b>${esc(v)}</b><span>${esc(l)}</span></div>`;
+    $('gauges').innerHTML =
+      g('', `${s.catalog.visible} / ${s.catalog.tools}`, 'tools callable') +
+      g(s.policy.allow_destructive ? 'bad' : 'ok', s.policy.allow_destructive ? 'enabled' : 'off', 'destructive tools') +
+      g('', s.engagements.verified.length, 'verified engagements') +
+      g(s.audit.ok ? 'ok' : 'bad', s.audit.ok ? 'intact' : 'BROKEN', `audit chain, ${s.audit.count} entries`) +
+      g(/denied/.test(s.policy.sandbox.network) ? 'ok' : 'warn', /denied/.test(s.policy.sandbox.network) ? 'denied' : 'not OS-denied', 'sandbox network');
+    $('scope').innerHTML = `
+      <dt>Always in scope</dt><dd>${esc(s.policy.self_scope.join(', '))}</dd>
+      <dt>Engagements</dt><dd>${s.engagements.verified.length ? s.engagements.verified.map((e) => `${esc(e.id)}: ${esc(e.targets.join(', '))} until ${esc(e.expires_at)}`).join('<br>') : 'None. Every other address, host or Qnet node is refused.'}${s.engagements.rejected.length ? `<br>Rejected: ${s.engagements.rejected.map((r) => esc(r.id + ' (' + r.reason + ')')).join(', ')}` : ''}</dd>
+      <dt>Sandbox</dt><dd>${esc(s.policy.sandbox.process)}. Network ${esc(s.policy.sandbox.network)}.</dd>
+      <dt>Listeners at inventory</dt><dd>${esc(s.catalog.listeners.map((l) => `${l.proto} ${l.addr}:${l.port}`).join(', ') || 'none')}</dd>
+      <dt>Signing key</dt><dd><code>${esc(s.signing_key.key_id)}</code> (ed25519)</dd>
+      <dt>Chain head</dt><dd><code>${esc(s.audit.head)}</code></dd>`;
+    return s;
+  }
+
+  async function connect() {
+    token = $('token').value.trim() || token;
+    if (!token) return;
+    try { sessionStorage.setItem('qa-token', token); } catch {}
+    $('token').value = '';
+    $('token').placeholder = 'Connected. Paste another seat token to switch.';
+    try { await refresh(); } catch (e) { $('who').textContent = e.status === 401 ? 'That token is not a seat on this gateway.' : e.message; return; }
+    lastSeq = 0; $('strip').innerHTML = ''; stream();
+    loadBoard();
+  }
+  $('connect').addEventListener('click', connect);
+  $('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(); });
+
+  // ---------- run ----------
+  $('run').addEventListener('click', async () => {
+    const b = $('run'); b.disabled = true; $('runmeta').textContent = 'running on the target…';
+    const out = $('runout');
+    try {
+      const r = await api('/api/execute', { method: 'POST', body: JSON.stringify({ program: $('program').value, timeout_ms: 60000 }) });
+      out.className = 'out ' + (r.ok ? 'ok' : 'bad');
+      out.textContent = r.ok ? (typeof r.value === 'string' ? r.value : JSON.stringify(r.value, null, 2)) : `${r.error.kind}${r.error.code ? ' / ' + r.error.code : ''}\n${r.error.message}`;
+      $('runmeta').textContent = `${r.ok ? 'returned' : 'stopped'} after ${r.calls} tool call${r.calls === 1 ? '' : 's'} — run receipt ${r.receipt.slice(0, 12)}`;
+      refresh();
+    } catch (e) { out.className = 'out bad'; out.textContent = e.message; $('runmeta').textContent = ''; }
+    b.disabled = false;
+  });
+
+  // ---------- search ----------
+  $('searchform').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const r = await api('/api/search?q=' + encodeURIComponent($('q').value));
+    $('stubs').innerHTML = r.matches.length ? r.matches.map((m) => `<li class="${m.callable ? '' : 'off'}"><span class="n">${esc(m.name)}</span> <span class="who">${esc(m.class)}${m.callable ? '' : ' — not callable'}</span><span class="s">${esc(m.summary)}</span><code>${esc(m.stub.replace(/ -> Promise<.*$/, ''))}</code></li>`).join('') : '<li class="empty">No tools on this target match. Try the kind of thing you want to see, like "ports" or "memory".</li>';
+  });
+
+  // ---------- scan ----------
+  const jump = (h) => { const el = document.querySelector(`[data-hash="${CSS.escape(h)}"]`); if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); } };
+  document.addEventListener('click', (e) => { const b = e.target.closest('.rc'); if (b) jump(b.dataset.h); });
+  let lastReport = null;
+  $('scan').addEventListener('click', async () => {
+    const b = $('scan'); b.disabled = true; $('scanmeta').textContent = 'running five checks on the target…';
+    try {
+      const r = await api('/api/checks/run', { method: 'POST', body: '{}' });
+      lastReport = r;
+      $('scanmeta').textContent = `${r.findings.length} findings, signed with key ${r.signature.key_id}, ${r.rejected.length} unbacked findings dropped`;
+      const failed = r.checks.filter((c) => !c.ok);
+      $('findings').innerHTML = (failed.length ? `<p class="empty">Checks that did not finish: ${failed.map((c) => esc(c.check + ' (' + c.error.message + ')')).join(', ')}</p>` : '') + (r.findings.length ? `<table><thead><tr><th>Severity</th><th>Finding</th><th class="ev">Receipt</th></tr></thead><tbody>${r.findings.map((f) => `<tr><td class="sev sev-${esc(f.severity)}">${esc(f.severity)}</td><td>${esc(f.title)}<span class="ex">${esc(f.evidence[0].tool)} ${esc((f.evidence[0].args || []).join(' ').slice(0, 80))}\n${esc(f.evidence[0].excerpt.split('\n')[0].slice(0, 160))}</span></td><td class="ev"><button class="rc" data-h="${esc(f.evidence[0].receipt)}">#${esc(f.evidence[0].seq)}</button></td></tr>`).join('')}</tbody></table>` : '<p class="empty">Nothing on the target differs from the image manifest.</p>');
+    } catch (e) { $('scanmeta').textContent = e.message; }
+    b.disabled = false;
+  });
+
+  // ---------- board ----------
+  async function loadBoard() {
+    try {
+      const d = await api('/api/board');
+      $('board').innerHTML = d.claims.length ? `<table><thead><tr><th>Claim</th><th>Status</th><th>What Agent Smith saw</th></tr></thead><tbody>${d.claims.map((c) => `<tr><td>${esc(c.finding.title)}<span class="ex">by ${esc(c.author_seat)}</span></td><td class="v-${esc(c.status)}">${esc(c.status)}</td><td>${esc(c.verdict ? c.verdict.observed : c.status === 'LOCKED' ? 'reproducing…' : 'waiting for a verifier')}${c.verdict && c.verdict.run_receipt ? ` <button class="rc" data-h="${esc(c.verdict.run_receipt)}">run</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="empty">The board is empty. Run the checks, then post the findings as claims.</p>';
+      return d;
+    } catch { return null; }
+  }
+  $('post').addEventListener('click', async () => { try { await api('/api/board/post', { method: 'POST', body: '{}' }); } catch (e) { alert(e.message); } loadBoard(); });
+  $('plant').addEventListener('click', async () => {
+    const ev = lastReport && lastReport.findings[0] ? lastReport.findings[0].evidence : [];
+    await api('/api/board/post', { method: 'POST', body: JSON.stringify({ tag: 'planted-false', findings: [
+      { id: 'planted-false-listener-5555', severity: 'high', title: 'Planted false: something listens on tcp/5555', evidence: ev, reproduce: { tool: 'netstat', args: ['-an'], expect: { type: 'listener', proto: 'tcp', port: 5555 } } },
+      { id: 'planted-false-ghostd', severity: 'medium', title: 'Planted false: ghostd is running', evidence: ev, reproduce: { tool: 'ps', args: ['-A', '-o', 'pid=', '-o', 'comm='], expect: { type: 'process', name: 'ghostd' } } },
+      { id: 'planted-false-forged', severity: 'high', title: 'Planted false: cites a receipt that was never issued', evidence: [{ receipt: 'f'.repeat(64), tool: 'netstat', args: ['-an'], excerpt: '' }], reproduce: { tool: 'netstat', args: ['-an'], expect: { type: 'listener', proto: 'tcp', port: 4444 } } },
+    ] }) });
+    loadBoard();
+  });
+  $('smith').addEventListener('click', async () => {
+    try { await api('/api/loop/smith', { method: 'POST', body: '{}' }); } catch (e) { alert(e.status === 403 ? 'Starting Agent Smith needs the operator seat.' : e.message); return; }
+    let n = 0; const tick = async () => { const d = await loadBoard(); if (d && d.claims.some((c) => c.status === 'OPEN' || c.status === 'LOCKED') && n++ < 60) setTimeout(tick, 1000); };
+    setTimeout(tick, 600);
+  });
+  $('verified').addEventListener('click', async () => {
+    try {
+      const r = await api('/api/report/verified', { method: 'POST', body: '{}' });
+      $('vreport').innerHTML = `<div class="signed"><b>Verified report signed.</b> ${r.findings.length} confirmed finding${r.findings.length === 1 ? '' : 's'}; ${r.board.refuted} refuted and ${r.board.unproven} unproven left out. Audit chain ${r.audit.verified ? 'intact' : 'BROKEN'} at ${r.audit.entries} entries. Signature <code>${esc(r.signature.sig.slice(0, 40))}…</code></div>`;
+    } catch (e) { $('vreport').innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+  });
+  $('reset').addEventListener('click', async () => { try { await api('/api/board/reset', { method: 'POST', body: '{}' }); } catch (e) { alert(e.message); } loadBoard(); $('vreport').innerHTML = ''; });
+
+  // ---------- integrity ----------
+  $('verifychain').addEventListener('click', async () => { const v = await api('/api/verify'); $('sealout').className = 'out ' + (v.ok ? 'ok' : 'bad'); $('sealout').textContent = v.ok ? `Chain intact: ${v.count} entries recomputed from the first link.\nhead ${v.head}` : `Chain broken at line ${v.bad_line}: ${v.reason}`; refresh(); });
+  $('seal').addEventListener('click', async () => { const s = await api('/api/seal'); $('sealout').className = 'out ok'; $('sealout').textContent = JSON.stringify({ ...s, public_pem: undefined }, null, 2) + '\n\n' + s.public_pem; });
+
+  if (token) connect();
+})();
+</script>
+</body>
+</html>

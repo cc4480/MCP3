@@ -78,3 +78,18 @@ jobs:
         env:
           MCPN_BIN_DIR: ${{ github.workspace }}/rust/target/debug
         run: node --test
+
+  qnx-agent:
+    # Code Mode gateway + on-target runner for QNX 8.0, tested on the Linux stand-in.
+    name: qnx-agent (stand-in)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Target utilities (io-sock equivalents on the stand-in)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq net-tools iputils-ping
+      - name: Tests
+        working-directory: qnx-agent
+        run: npm test

@@ -1,0 +1,14 @@
+{
+  "name": "qnx-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Code Mode security agent for QNX 8.0: two MCP tools, a pre-spawn scope gate, hash-chained receipts, and independent verification.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build:runner": "make -C node-runtime",
+    "standin": "sh scripts/standin-up.sh",
+    "test": "make -sC node-runtime && node --test test/*.test.js",
+    "prove": "node scripts/prove.js standin/config.json docs/receipts",
+    "smith": "node loop/smith.js --token-file standin/state/seat-smith.token"
+  }
+}
