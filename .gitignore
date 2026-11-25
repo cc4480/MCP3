@@ -1,4 +1,6 @@
 target/
 *.log
+# interop fixture the ts-verifier tests read (made by verifiers/ts/scripts/regen-fixtures.py)
+!verifiers/ts/fixtures/audit.log
 run-*.ps1
 __pycache__/
